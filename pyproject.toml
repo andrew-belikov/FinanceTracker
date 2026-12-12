@@ -36,6 +36,9 @@ python_version = "3.12"
 files = [
     "src/financetracker/config",
     "src/financetracker/domain/performance.py",
+    "src/financetracker/domain/operations.py",
+    "src/financetracker/domain/assets.py",
+    "src/financetracker/domain/cashflows.py",
     "src/financetracker/domain/payouts.py",
     "src/financetracker/tracker/http_policy.py",
 ]

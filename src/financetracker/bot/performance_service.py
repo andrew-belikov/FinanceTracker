@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime
 from decimal import Decimal
 
 from financetracker.domain.performance import (
-    compute_twr_series,
+    as_utc,
+    external_flows,
+    twr_at_snapshots,
     compute_xirr,
     project_run_rate_value,
 )
 from financetracker.bot.financials_repository import get_external_cashflows_raw
 from financetracker.bot.portfolio_repository import get_latest_snapshot_with_id, get_portfolio_timeseries
 from financetracker.bot.runtime import (
-    DEPOSIT_OPERATION_TYPES,
-    IIS_TAX_DEDUCTION_CATEGORY,
-    WITHDRAWAL_OPERATION_TYPES,
     fmt_decimal_rub,
     fmt_pct,
     fmt_rub,
@@ -84,86 +83,62 @@ def render_twr_summary_text(
         f"*XIRR*: {xirr_text} годовых\n"
         f"*Run-rate на {projection_date_text}*: {projection_text}\n"
         "_Сценарий: без новых пополнений и выводов._"
+        + ("\n⚠️ Последняя оценка отсутствует. Показан последний известный TWR." if last_value is None else "")
     )
 
 
 def build_net_external_flow_by_day(external_cashflows: list[dict]) -> dict[date, float]:
-    net_external_flow_by_day: dict[date, float] = {}
-    for row in external_cashflows:
-        dt = row.get("date")
-        local_date = to_local_market_date(dt)
-        if local_date is None:
-            continue
-
-        amount = abs(float(row.get("amount") or 0.0))
-        operation_type = (row.get("operation_type") or "").strip()
-        if (
-            operation_type in DEPOSIT_OPERATION_TYPES
-            and row.get("cashflow_category") == IIS_TAX_DEDUCTION_CATEGORY
-        ):
-            continue
-        if operation_type in DEPOSIT_OPERATION_TYPES:
-            signed_amount = amount
-        elif operation_type in WITHDRAWAL_OPERATION_TYPES:
-            signed_amount = -amount
-        else:
-            continue
-
-        net_external_flow_by_day[local_date] = net_external_flow_by_day.get(local_date, 0.0) + signed_amount
-
-    return net_external_flow_by_day
+    totals: dict[date, float] = {}
+    for instant, amount in external_flows(external_cashflows):
+        day = to_local_market_date(instant)
+        totals[day] = totals.get(day, 0.0) + float(amount)
+    return totals
 
 
 def compute_twr_timeseries(session, account_id: str):
-    snapshot_rows = get_portfolio_timeseries(session, account_id)
-    external_cashflows = get_external_cashflows_raw(session, account_id)
-    net_external_flow_by_day = build_net_external_flow_by_day(external_cashflows)
-    return compute_twr_series(snapshot_rows, net_external_flow_by_day)
+    return twr_at_snapshots(
+        get_portfolio_timeseries(session, account_id),
+        get_external_cashflows_raw(session, account_id),
+    )
 
 
-def build_xirr_external_cashflows(external_cashflows: list[dict]) -> list[tuple[datetime, float]]:
-    cashflows: list[tuple[datetime, float]] = []
-    for row in external_cashflows:
-        dt = row.get("date")
-        if dt is None:
-            continue
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-
-        amount = abs(float(row.get("amount") or 0.0))
-        operation_type = (row.get("operation_type") or "").strip()
-        if (
-            operation_type in DEPOSIT_OPERATION_TYPES
-            and row.get("cashflow_category") == IIS_TAX_DEDUCTION_CATEGORY
-        ):
-            continue
-        if operation_type in DEPOSIT_OPERATION_TYPES:
-            cashflows.append((dt, -amount))
-        elif operation_type in WITHDRAWAL_OPERATION_TYPES:
-            cashflows.append((dt, amount))
-    return cashflows
+def build_xirr_external_cashflows(
+    external_cashflows: list[dict], *, through: datetime | None = None,
+) -> list[tuple[datetime, float]]:
+    cutoff = as_utc(through) if through is not None else None
+    return [
+        (instant, -float(amount))
+        for instant, amount in external_flows(external_cashflows)
+        if cutoff is None or instant <= cutoff
+    ]
 
 
 def compute_portfolio_xirr_and_run_rate(
-    session,
-    account_id: str,
+    session, account_id: str,
 ) -> tuple[float | None, float | None, date | None]:
     latest_snapshot = get_latest_snapshot_with_id(session, account_id)
-    if latest_snapshot is None or latest_snapshot.get("total_value") is None:
+    if not latest_snapshot or latest_snapshot.get("total_value") is None:
         return None, None, None
+    return xirr_for_snapshot(latest_snapshot, get_external_cashflows_raw(session, account_id))
 
-    cashflows = build_xirr_external_cashflows(get_external_cashflows_raw(session, account_id))
 
-    if latest_snapshot["snapshot_at"] is not None:
-        terminal_dt = latest_snapshot["snapshot_at"]
-        if terminal_dt.tzinfo is None:
-            terminal_dt = terminal_dt.replace(tzinfo=timezone.utc)
-    else:
-        terminal_dt = datetime.combine(
-            latest_snapshot["snapshot_date"],
-            time.max,
-        ).replace(tzinfo=timezone.utc)
+def portfolio_performance(session, account_id: str):
+    """Use exactly the same observations and cashflows for both metrics."""
+    snapshots = get_portfolio_timeseries(session, account_id)
+    if len(snapshots) < 2:
+        return None
+    operations = get_external_cashflows_raw(session, account_id)
+    return twr_at_snapshots(snapshots, operations), xirr_for_snapshot(snapshots[-1], operations)
 
+
+def xirr_for_snapshot(
+    latest_snapshot: dict, operations: list[dict],
+) -> tuple[float | None, float | None, date | None]:
+    if (latest_snapshot.get("snapshot_at") is None or latest_snapshot.get("total_value") is None
+            or latest_snapshot.get("currency", "RUB") != "RUB"):
+        return None, None, None
+    terminal_dt = as_utc(latest_snapshot["snapshot_at"])
+    cashflows = build_xirr_external_cashflows(operations, through=terminal_dt)
     current_value = float(latest_snapshot["total_value"])
     cashflows.append((terminal_dt, current_value))
 

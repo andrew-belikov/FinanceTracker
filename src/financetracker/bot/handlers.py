@@ -44,8 +44,7 @@ from financetracker.bot.runtime import (
 )
 from financetracker.bot.payout_service import build_payout_calendar_text_for_account
 from financetracker.bot.performance_service import (
-    compute_portfolio_xirr_and_run_rate,
-    compute_twr_timeseries,
+    portfolio_performance,
     render_twr_summary_text,
 )
 from financetracker.bot.rebalance_service import (
@@ -235,16 +234,14 @@ def _new_private_temp_path(*, prefix: str, suffix: str) -> str:
 
 def _build_twr_artifact(path: str):
     with db_session() as session:
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ", "postgresql_readonly": True})
         account_id = resolve_reporting_account_id(session)
         if account_id is None:
             return "account_unavailable", None
-        data = compute_twr_timeseries(session, account_id)
-        if not data:
+        result = portfolio_performance(session, account_id)
+        if not result:
             return "insufficient", None
-        xirr_value, projected_value, projection_date = compute_portfolio_xirr_and_run_rate(
-            session,
-            account_id,
-        )
+        data, (xirr_value, projected_value, projection_date) = result
     dates, values, twr = data
     summary_text = render_twr_summary_text(
         last_date=dates[-1],
@@ -522,21 +519,22 @@ async def cmd_year(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     try:
-        summary_text, diff_text, label = await run_blocking_command(build_year_summary, year)
+        period = get_year_period(year)
+        summary_text, diff_text, label = await run_blocking_command(build_year_summary, year, period=period)
     except ValueError as exc:
         await update.message.reply_text(str(exc))
         return
     await safe_send_message(context.bot, update.effective_chat.id, summary_text, parse_mode="Markdown")
 
-    _, period_end_dt_exclusive, _, _ = get_year_period(year)
-    chart_year = year if year is not None else datetime.now(TZ).year
+    chart_year = period[0].astimezone(TZ).year
+    end_date_exclusive = period[1].astimezone(TZ).date()
     chart_path = _new_private_temp_path(prefix=f"year_{chart_year}_", suffix=".png")
     try:
         chart = await run_blocking_command(
             build_year_chart,
             chart_path,
             year=chart_year,
-            end_date_exclusive=period_end_dt_exclusive.date(),
+            end_date_exclusive=end_date_exclusive,
             timeout_cleanup=_cleanup_path_when_done(chart_path),
         )
     except ValueError as exc:
@@ -560,7 +558,7 @@ async def cmd_year(update: Update, context: ContextTypes.DEFAULT_TYPE):
             build_year_monthly_delta_chart,
             delta_chart_path,
             year=chart_year,
-            end_date_exclusive=period_end_dt_exclusive.date(),
+            end_date_exclusive=end_date_exclusive,
             timeout_cleanup=_cleanup_path_when_done(delta_chart_path),
         )
     except ValueError as exc:

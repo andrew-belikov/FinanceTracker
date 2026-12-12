@@ -7,6 +7,7 @@ from financetracker.bot.rebalance_repository import (
     get_rebalance_targets as query_get_rebalance_targets,
     replace_rebalance_targets as query_replace_rebalance_targets,
 )
+from financetracker.domain.cashflows import normalize_operation_currency
 from financetracker.domain.rebalance import (
     REBALANCE_ASSET_CLASSES,
     REBALANCE_CLASS_LABELS,
@@ -104,6 +105,12 @@ def get_latest_rebalance_snapshot(session, account_id: str) -> dict:
         total_portfolio_value = normalize_decimal(latest_snapshot["total_value"])
         positions = get_positions_for_snapshot(session, latest_snapshot["id"])
 
+    if latest_snapshot and (
+        normalize_operation_currency(latest_snapshot.get("currency")) != "RUB"
+        or any(normalize_operation_currency(row.get("currency")) != "RUB" for row in positions)
+    ):
+        return {"notice": "В портфеле есть оценки не в рублях или без валюты. Рублёвый план не рассчитан."}
+
     class_values, other_groups = aggregate_rebalance_values_by_class(positions)
     if total_portfolio_value <= 0:
         total_portfolio_value = sum(class_values.values()) + sum(other_groups.values())
@@ -157,6 +164,8 @@ def build_targets_text_for_account(session, account_id: str) -> str:
         return REBALANCE_TARGETS_NOT_CONFIGURED_TEXT
 
     snapshot = get_latest_rebalance_snapshot(session, account_id)
+    if "notice" in snapshot:
+        return snapshot["notice"]
     rebalance_plan = compute_rebalance_plan(snapshot["class_values"], targets)
     snapshot_date = snapshot["snapshot_date"]
 
@@ -190,6 +199,8 @@ def build_rebalance_text_for_account(session, account_id: str) -> str:
         return REBALANCE_TARGETS_NOT_CONFIGURED_TEXT
 
     snapshot = get_latest_rebalance_snapshot(session, account_id)
+    if "notice" in snapshot:
+        return snapshot["notice"]
     rebalance_plan = compute_rebalance_plan(snapshot["class_values"], targets)
     snapshot_date = snapshot["snapshot_date"]
 
@@ -252,12 +263,15 @@ def build_invest_text_for_account(
     header: str | None = None,
 ) -> str:
     targets = get_rebalance_targets(session, account_id)
+    prefix = header + "\n" if header else ""
     if targets is None:
-        return REBALANCE_FEATURE_UNAVAILABLE_TEXT
+        return prefix + REBALANCE_FEATURE_UNAVAILABLE_TEXT
     if not targets:
-        return REBALANCE_TARGETS_NOT_CONFIGURED_TEXT
+        return prefix + REBALANCE_TARGETS_NOT_CONFIGURED_TEXT
 
     snapshot = get_latest_rebalance_snapshot(session, account_id)
+    if "notice" in snapshot:
+        return prefix + snapshot["notice"]
     rebalance_plan = compute_rebalance_plan(snapshot["class_values"], targets)
     invest_plan = compute_invest_plan(snapshot["class_values"], targets, deposit_amount)
 

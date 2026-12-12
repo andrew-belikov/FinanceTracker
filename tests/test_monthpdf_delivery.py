@@ -26,6 +26,11 @@ async def deliver_now(**kwargs):
 
 
 class MonthPdfDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch(
+            "financetracker.bot.scheduled_jobs._all_notification_deliveries_complete", return_value=False,
+        ))
+
     def _build_context(self):
         return SimpleNamespace(bot=object())
 

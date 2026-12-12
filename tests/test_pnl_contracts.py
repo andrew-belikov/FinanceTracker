@@ -17,7 +17,6 @@ from financetracker.domain.performance import compute_cost_basis_pnl_pct
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SUMMARY_SERVICE_FILE = PROJECT_ROOT / "src" / "financetracker" / "bot" / "summary_service.py"
 PAYLOAD_TIMESERIES_FILE = PROJECT_ROOT / "src" / "financetracker" / "reporting" / "payload_timeseries.py"
-QUERIES_FILE = PROJECT_ROOT / "src" / "financetracker" / "bot" / "queries.py"
 
 
 def load_function(file_path: Path, name: str, namespace: dict):
@@ -340,65 +339,41 @@ class StructurePnlDenominatorTests(unittest.TestCase):
         self.assertNotIn("+999.0 %", text)
 
 
-class FakeSql(str):
-    def bindparams(self, *_args, **_kwargs):
-        return self
-
-
-class FakeScalarResult:
-    def __init__(self, value):
-        self.value = value
-
-    def scalar_one(self):
-        return self.value
-
-
-class SequentialDb:
-    def __init__(self, values):
-        self.values = iter(values)
-
-    def execute(self, *_args, **_kwargs):
-        return FakeScalarResult(next(self.values))
-
-    @contextmanager
-    def begin_nested(self):
-        yield
-
-
 class TaxSignContractTests(unittest.TestCase):
-    def _load_query(self, name):
-        namespace = {
-            "Decimal": Decimal,
-            "text": FakeSql,
-            "operations_dedup_statement": FakeSql,
-            "bindparam": lambda *_args, **_kwargs: object(),
-            "TAX_OPERATION_TYPES": ("OPERATION_TYPE_TAX",),
-            "EXECUTED_OPERATION_STATE": "OPERATION_STATE_EXECUTED",
-            "_is_undefined_table_error": lambda *_args: False,
-            "_required_relation_savepoint": lambda db: db.begin_nested(),
-        }
-        return load_function(QUERIES_FILE, name, namespace)
+    def setUp(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from financetracker.database.models import Operation, PortfolioSnapshot
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        for table in (Operation.__table__, PortfolioSnapshot.__table__):
+            table.create(engine)
+        self.db = Session(engine)
+        self.addCleanup(self.db.close)
+        for i, (kind, amount) in enumerate((
+            ("COUPON", 100), ("BOND_TAX", -13), ("TAX", -5),
+            ("BOND_TAX", 7), ("TAX_PROGRESSIVE", 3),
+        ), start=1):
+            self.db.add(Operation(
+                id=i, operation_id=str(i), account_id="acc", currency="RUB",
+                date=datetime(2026, 1, i), operation_type="OPERATION_TYPE_" + kind,
+                state="OPERATION_STATE_EXECUTED", amount=amount,
+            ))
+        self.db.flush()
 
     def test_withholding_and_operation_tax_are_positive_expenses(self):
-        get_taxes = self._load_query("get_taxes_for_period")
-
-        result = get_taxes(SequentialDb([-13, 5]), "acc", datetime(2026, 1, 1), datetime(2026, 2, 1))
-
-        self.assertEqual(result, Decimal("18"))
+        from financetracker.bot import financials_repository
+        from financetracker.reporting import repository
+        for reader in (financials_repository, repository):
+            args = (self.db, "acc", datetime(2026, 1, 1), datetime(2026, 1, 3, 23, 59), "RUB")
+            self.assertEqual(reader.get_taxes_for_period(*args), Decimal("18"))
+            self.assertEqual(reader.get_income_for_period(*args), (Decimal("87"), 0))
 
     def test_positive_tax_cashflow_is_reported_as_separate_refund(self):
-        get_taxes = self._load_query("get_taxes_for_period")
-        get_refunds = self._load_query("get_tax_refunds_for_period")
-        self.assertIsNotNone(get_refunds, "separate tax refund query is missing")
-
-        self.assertEqual(
-            get_taxes(SequentialDb([0, 0]), "acc", datetime(2026, 1, 1), datetime(2026, 2, 1)),
-            Decimal("0"),
-        )
-        self.assertEqual(
-            get_refunds(SequentialDb([7, 3]), "acc", datetime(2026, 1, 1), datetime(2026, 2, 1)),
-            Decimal("10"),
-        )
+        from financetracker.bot import financials_repository
+        args = (self.db, "acc", datetime(2026, 1, 4), datetime(2026, 2, 1), "RUB")
+        self.assertEqual(financials_repository.get_taxes_for_period(*args), 0)
+        self.assertEqual(financials_repository.get_tax_refunds_for_period(*args), Decimal("10"))
 
 
 if __name__ == "__main__":

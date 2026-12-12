@@ -1,6 +1,6 @@
 # Схема PostgreSQL
 
-- **Contract ID / версия:** `schema_manifest.v3`
+- **Contract ID / версия:** `schema_manifest.v4`
 - **Статус:** active
 - **Владелец:** `financetracker.database`
 - **Writers:** `tracker`, migration runner, bot delivery/lease repositories
@@ -142,8 +142,29 @@ Broker operations: `id bigint ! PK default nextval`, `account_id text !`,
 - `IX ix_operations_cashflow_category(account_id, cashflow_category, date)`.
 - `cashflow_category='iis_tax_deduction'` — единственное активное ручное
   значение; broker upsert MUST сохранять ручную классификацию.
-- Financial readers используют deduplicated operation view/CTE и только
-  `state='OPERATION_STATE_EXECUTED'`, когда это требуется расчётом.
+- `IX ix_operations_account_date(account_id, date)` ограничивает чтение периодом.
+- Уникальность пары ключей проверяется при `migrate --check`. Общая проекция
+  не сортирует историю. Финансовые суммы берутся только по исполненным операциям.
+
+### `operation_sync`
+
+`account_id text ! PK`, `synced_through timestamptz !`, `reconciled_at timestamptz ?`.
+Верхняя граница последней полной пагинации и время расширенной сверки меняются
+в транзакции операций. Поздние исправления остаются возможными.
+
+### `invest_notification_bootstraps`
+
+`account_id text ! PK`, `cutoff_at timestamptz !`. Граница начальной истории
+задаётся один раз. Для имеющих журнал счетов при переходе это 01.01.1970 UTC.
+
+### `bot_intraday_push_bundles`
+
+`report_date date ! PK`, `account_id text !`, `bot_id bigint !`, `attempt_id text !`,
+`message_text text !`, `chart_png bytea !`, `created_at timestamptz ! default now()`.
+Ключ соответствует единственному плановому заданию на дату. После начала
+доставки состав не меняется. При подготовке удаляются записи возрастом от
+семи отчётных дат. Восстановление другой парой счёта и бота запрещено.
+Текст и изображение содержат финансовые данные и подлежат той же защите, что дамп.
 
 ### `income_events`
 
@@ -152,6 +173,9 @@ Broker operations: `id bigint ! PK default nextval`, `account_id text !`,
 `event_type varchar !`, `gross_amount numeric(18,2) !`,
 `tax_amount numeric(18,2) !`, `net_amount numeric(18,2) !`,
 `net_yield_pct numeric(9,4) !`, `notified boolean ! default false`,
+`notification_suppressed boolean ! default false` (при подавлении также выставляется
+`notified=true` для совместимости со старой очередью. Подтверждение фактической
+доставки проверяется по журналу получателей),
 `created_at timestamptz ! default now()`, `currency text !`.
 
 `UQ uq_income_events_account_figi_date_type_currency(account_id, figi,
@@ -179,6 +203,11 @@ event_date, event_type, currency)` не допускает смешения ва
 
 Активные classes: `stocks`, `bonds`, `etf`, `currency`. Допустимый диапазон и
 сумма целей проверяются application layer, не DB constraint.
+
+Для новых взносов в журнале доставки ключ равен `deposit:` и SHA-256 от
+компактного JSON-массива строк `[account_id,operation_id]`. При наличии
+старого ключа `operation_id` используется он, если операция однозначно относится
+к одному счёту. При конфликте необходимо проверить историю по получателям.
 
 ### `invest_notifications`
 
@@ -257,6 +286,13 @@ macOS resource-fork `._*` исключены. Актуальный ordered set:
 15. `20260915_schema_contract_alignment.sql`
 16. `20260915_timezone_aware_utc.sql`
 17. `20260916_intraday_portfolio_snapshots.sql`
+18. `20261212_operation_sync_and_delivery.sql`
+
+Переход с v3 добавляет таблицы и индекс до замены процессов. У нового признака
+есть серверное значение `false`, поэтому старый writer может продолжать запись.
+Обратный переход не требует удаления колонок. Старый бот не понимает новые
+статусы и ключи доставки, перед его запуском остановите рассылку и сверьте
+незавершённые попытки. Старый manifest не проверяет новую историю миграций.
 
 Одна migration и запись ledger коммитятся атомарно под PostgreSQL advisory lock
 `1731904221`. Session-local timezone берётся из `TIMEZONE`, затем legacy
@@ -293,4 +329,4 @@ FINANCETRACKER_POSTGRES_INTEGRATION=1 python -m unittest \
   tests.test_postgresql_integration
 ```
 
-Integration check требует отдельный PostgreSQL 16 и не запускается по умолчанию.
+Интеграционные проверки требуют отдельного PostgreSQL 16 с одноразовой базой `financetracker_ci` и не запускаются по умолчанию.

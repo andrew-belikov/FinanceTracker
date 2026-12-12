@@ -66,26 +66,9 @@ def __getattr__(name):
         return requests
     return getattr(_legacy, name)
 
-class RuntimeConfigurationError(ValueError):
-    """Raised when required runtime configuration is absent or unsafe."""
-
-
-def parse_verify_ssl(raw_value, *, app_env, allow_insecure_test):
-    normalized = "true" if raw_value is None else raw_value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized not in {"0", "false", "no", "off"}:
-        raise RuntimeConfigurationError("VERIFY_SSL must be a strict boolean")
-    if app_env.strip().lower() != "test" or not allow_insecure_test:
-        raise RuntimeConfigurationError(
-            "VERIFY_SSL=false is allowed only with explicit test break-glass"
-        )
-    return False
-
-
-def validate_database_credentials(*, db_dsn, db_password):
-    if not (db_dsn or "").strip() and not (db_password or "").strip():
-        raise RuntimeConfigurationError("Database credentials must be explicitly configured")
+RuntimeConfigurationError = _legacy.RuntimeConfigurationError
+parse_verify_ssl = _legacy.parse_verify_ssl
+validate_database_credentials = _legacy.validate_database_credentials
 
 
 _LEGACY_SEAMS = (

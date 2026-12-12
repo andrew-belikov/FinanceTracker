@@ -5,24 +5,9 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from financetracker.domain.assets import build_logical_asset_id
+from financetracker.domain.assets import build_logical_asset_id, pick_alias_row as pick_alias_row
+from financetracker.domain.cashflows import normalize_operation_currency
 from financetracker.reporting.runtime import normalize_decimal
-
-
-def pick_alias_row(
-    row: dict[str, Any],
-    alias_by_instrument_uid: dict[str, dict[str, Any]],
-    alias_by_figi: dict[str, dict[str, Any]],
-) -> dict[str, Any] | None:
-    instrument_uid = row.get("instrument_uid")
-    figi = row.get("figi")
-    if instrument_uid:
-        alias_row = alias_by_instrument_uid.get(instrument_uid)
-        if alias_row is not None:
-            return alias_row
-    if figi:
-        return alias_by_figi.get(figi)
-    return None
 
 
 def build_asset_identity(
@@ -52,6 +37,32 @@ def build_asset_identity(
         "ticker": ticker,
         "name": name,
     }
+
+
+def comparable_positions(
+    start: list[dict], end: list[dict], observations: list[dict],
+    by_uid: dict, by_figi: dict, base_currency: str,
+) -> tuple[list[dict], list[dict], list[dict], list[str]]:
+    """Exclude the whole asset on a currency switch, avoiding a fictitious close or purchase."""
+    def key(row: dict) -> str:
+        alias = pick_alias_row(row, by_uid, by_figi)
+        return build_asset_identity(row, alias_row=alias)["logical_asset_id"]
+
+    excluded = set()
+    currencies = set()
+    for rows in (start, end, observations):
+        for row in rows:
+            unit = normalize_operation_currency(row.get("currency"))
+            if unit != base_currency:
+                currencies.add(unit)
+                excluded.add(key(row))
+    if not excluded:
+        return start, end, observations, []
+
+    def eligible(rows: list[dict]) -> list[dict]:
+        return [row for row in rows if key(row) not in excluded]
+
+    return eligible(start), eligible(end), eligible(observations), sorted(currencies)
 
 
 def normalize_positions(

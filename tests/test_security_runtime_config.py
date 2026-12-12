@@ -78,12 +78,12 @@ class RuntimeConfigurationTests(unittest.TestCase):
             self.assertNotRegex(source, r'os\.getenv\("DB_PASSWORD",\s*"[^\"]+"\)')
 
     def test_tls_defaults_true_and_false_requires_explicit_test_break_glass(self):
-        symbols = load_symbols(
-            TRACKER_FILE,
-            {"RuntimeConfigurationError", "parse_verify_ssl"},
-        )
-        parse = symbols["parse_verify_ssl"]
-        error = symbols["RuntimeConfigurationError"]
+        from financetracker.tracker import app, runtime
+
+        self.assertIs(app.parse_verify_ssl, runtime.parse_verify_ssl)
+        self.assertIs(app.validate_database_credentials, runtime.validate_database_credentials)
+        parse = app.parse_verify_ssl
+        error = app.RuntimeConfigurationError
 
         self.assertTrue(parse(None, app_env="prod", allow_insecure_test=False))
         self.assertTrue(parse("true", app_env="prod", allow_insecure_test=False))

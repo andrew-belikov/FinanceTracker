@@ -12,8 +12,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 from financetracker.reporting import report_payload  # noqa: E402
-from financetracker.bot import queries  # noqa: E402
-from financetracker.bot import services  # noqa: E402
+from financetracker.bot import financials_repository, dataset_repository  # noqa: E402
+from financetracker.bot import summary_service as services  # noqa: E402
 
 
 BREAKDOWN = [
@@ -84,6 +84,27 @@ class CurrencySummaryDisplayTests(unittest.TestCase):
         self.assertIn("UNKNOWN", text_value)
         self.assertIn("не включена", text_value.lower())
 
+    def test_month_separates_calendar_turnover_and_timestamped_pnl(self):
+        start = {"id": 10, "total_value": 1000, "snapshot_at": datetime(2026, 3, 31, 18, tzinfo=timezone.utc), "currency": "RUB"}
+        end = {"id": 12, "total_value": 1100, "snapshot_at": datetime(2026, 4, 1, 18, tzinfo=timezone.utc), "currency": "RUB"}
+        with ExitStack() as stack:
+            for patcher in self._common_patches():
+                stack.enter_context(patcher)
+            stack.enter_context(mock.patch.object(services, "get_positions_for_snapshot", return_value=[]))
+            stack.enter_context(mock.patch.object(services, "get_deposits_for_period", return_value=500))
+            flows = stack.enter_context(mock.patch.object(services, "get_net_external_flow_for_period", side_effect=[500, 0, 500, 500]))
+            snapshots = stack.enter_context(mock.patch.object(services, "get_month_snapshots", return_value=(start, end)))
+            text = services.build_month_summary()
+            self.assertIn("100 ₽", text)
+            self.assertIn("01.04.2026", text)
+            self.assertIn("календарный месяц 500 ₽", text)
+            self.assertNotIn("-400 ₽", text)
+            self.assertEqual(flows.call_args.args[2:], (start["snapshot_at"].replace(microsecond=1),
+                                                       end["snapshot_at"].replace(microsecond=1)))
+            for invalid in (None, {**end, "total_value": None}):
+                snapshots.return_value = (start, invalid)
+                self.assertIn("Недостаточно сопоставимых оценок", services.build_month_summary())
+
     def test_week_month_show_each_income_currency_and_unknown_warning(self):
         builders = (
             (
@@ -92,7 +113,7 @@ class CurrencySummaryDisplayTests(unittest.TestCase):
                     mock.patch.object(
                         services,
                         "get_latest_snapshot_with_id",
-                        return_value={"id": 1, "snapshot_date": date(2026, 4, 15), "total_value": 1000},
+                        return_value={"id": 1, "snapshot_date": date(2026, 4, 15), "total_value": 1000, "currency": "RUB"},
                     ),
                     mock.patch.object(services, "get_last_snapshot_before_date", return_value=None),
                 ),
@@ -103,7 +124,7 @@ class CurrencySummaryDisplayTests(unittest.TestCase):
                     mock.patch.object(
                         services,
                         "get_month_snapshots",
-                        return_value=(None, {"id": 1, "snapshot_date": date(2026, 4, 15), "total_value": 1000}),
+                        return_value=(None, {"id": 1, "snapshot_date": date(2026, 4, 15), "total_value": 1000, "currency": "RUB"}),
                     ),
                     mock.patch.object(services, "get_positions_for_snapshot", return_value=[]),
                     mock.patch.object(services, "compute_positions_diff_lines", return_value=[]),
@@ -147,53 +168,6 @@ class CurrencyReportFactsTests(unittest.TestCase):
         self.assertTrue(facts["unknown_income_currency_warning"])
 
 
-class _MappingRows:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def mappings(self):
-        return self
-
-    def all(self):
-        return self._rows
-
-
-class _BreakdownDb:
-    def __init__(self):
-        self._results = [
-            [
-                {
-                    "currency": "RUB",
-                    "coupons": Decimal("87"),
-                    "dividends": Decimal("0"),
-                    "taxes": Decimal("13"),
-                    "tax_refunds": Decimal("3"),
-                },
-                {
-                    "currency": "USD",
-                    "coupons": Decimal("9"),
-                    "dividends": Decimal("4"),
-                    "taxes": Decimal("1"),
-                    "tax_refunds": Decimal("2"),
-                },
-            ],
-            [
-                {
-                    "currency": "UNKNOWN",
-                    "taxes": Decimal("5"),
-                    "tax_refunds": Decimal("7"),
-                }
-            ],
-        ]
-
-    @contextmanager
-    def begin_nested(self):
-        yield
-
-    def execute(self, *_args, **_kwargs):
-        return _MappingRows(self._results.pop(0))
-
-
 class _UndefinedTableError(Exception):
     pgcode = "42P01"
 
@@ -212,17 +186,32 @@ class _MissingIncomeDb:
         self.calls += 1
         if self.calls == 1:
             raise ProgrammingError("select income_events", {}, _UndefinedTableError())
-        return _MappingRows([])
+        raise AssertionError("query must fail closed")
 
 
 class CurrencyBreakdownQueryTests(unittest.TestCase):
     def test_income_taxes_and_refunds_stay_separate_by_nominal_currency(self):
-        rows = queries.get_income_currency_breakdown_for_period(
-            _BreakdownDb(),
-            "acc",
-            datetime(2026, 4, 1),
-            datetime(2026, 5, 1),
-        )
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from financetracker.database.models import Operation
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Operation.__table__.create(engine)
+        with Session(engine) as session:
+            for i, (cur, kind, value) in enumerate([
+                ("RUB", "COUPON", 100), ("RUB", "BOND_TAX", -13),
+                ("USD", "COUPON", 10), ("USD", "BOND_TAX", -1), ("USD", "TAX", 2),
+                ("UNKNOWN", "TAX", -5), ("UNKNOWN", "TAX", 7),
+            ], 1):
+                session.add(Operation(
+                    id=i, operation_id=str(i), account_id="acc", amount=value, currency=cur,
+                    operation_type="OPERATION_TYPE_" + kind, state="OPERATION_STATE_EXECUTED",
+                    date=datetime(2026, 4, i),
+                ))
+            session.flush()
+            rows = financials_repository.get_income_currency_breakdown_for_period(
+                session, "acc", datetime(2026, 4, 1), datetime(2026, 5, 1),
+            )
 
         self.assertEqual([row["currency"] for row in rows], ["RUB", "UNKNOWN", "USD"])
         self.assertEqual(rows[0]["coupons"], Decimal("87"))
@@ -236,7 +225,7 @@ class CurrencyBreakdownQueryTests(unittest.TestCase):
         db = _MissingIncomeDb()
 
         with self.assertRaises(ProgrammingError):
-            queries.get_income_currency_breakdown_for_period(
+            dataset_repository.get_income_events_for_period(
                 db,
                 "acc",
                 datetime(2026, 4, 1),

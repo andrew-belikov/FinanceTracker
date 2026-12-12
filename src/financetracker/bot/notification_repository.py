@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import TypedDict
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import DateTime, bindparam, text
 
 from financetracker.bot.sql import operations_dedup_statement
 from financetracker.bot.runtime import (
@@ -28,9 +28,12 @@ class IncomeNotificationRow(TypedDict):
 
 
 class InvestNotificationRow(TypedDict):
+    legacy_delivery: bool
+    ambiguous_delivery: bool
     operation_id: str
     date: datetime
     amount: Decimal
+    currency: str | None
     cashflow_category: str | None
 
 
@@ -52,6 +55,7 @@ __all__ = [
     "complete_daily_job_run",
     "complete_notification_delivery",
     "get_notification_delivery_status",
+    "started_job_lease_expires_at",
     "get_pending_invest_notifications",
     "get_unnotified_income_events",
     "heartbeat_daily_job_run",
@@ -64,105 +68,90 @@ __all__ = [
     "set_iis_tax_deduction_category",
 ]
 
-def bootstrap_invest_notifications(session, account_id: str) -> bool:
+
+def bootstrap_invest_notifications(
+    session, account_id: str, *, now_utc: datetime | None = None,
+) -> bool:
+    """Claim the initial cutoff once, including for accounts with no deposits."""
+    now = now_utc or datetime.now(timezone.utc)
+    params = {
+        "account_id": account_id,
+        "operation_types": DEPOSIT_OPERATION_TYPES,
+        "executed_state": EXECUTED_OPERATION_STATE,
+        "bootstrap_cutoff": now - timedelta(minutes=2),
+        "created_at": now,
+    }
     try:
-        existing_count = session.execute(
-            text(
-                """
-                SELECT COUNT(*)
-                FROM invest_notifications
-                WHERE account_id = :account_id
-                """
-            ),
-            {"account_id": account_id},
-        ).scalar_one()
+        inserted = session.execute(text("""
+            INSERT INTO invest_notification_bootstraps (account_id, cutoff_at)
+            VALUES (:account_id, :bootstrap_cutoff)
+            ON CONFLICT (account_id) DO NOTHING
+            RETURNING account_id
+        """), params).first()
+        if inserted:
+            session.execute(operations_dedup_statement("""
+                INSERT INTO invest_notifications (
+                    account_id, operation_id, operation_date, amount, created_at
+                )
+                SELECT d.account_id, d.operation_id, d.date, ABS(d.amount), :created_at
+                FROM operations_dedup d
+                WHERE d.account_id = :account_id
+                  AND d.operation_type IN :operation_types
+                  AND d.state = :executed_state
+                  AND d.date < :bootstrap_cutoff
+                  AND NOT EXISTS (
+                      SELECT 1 FROM bot_notification_deliveries ledger
+                      WHERE ledger.notification_kind = 'invest_notification'
+                        AND ledger.notification_key = d.operation_id
+                  )
+                ON CONFLICT (account_id, operation_id) DO NOTHING
+            """).bindparams(bindparam("operation_types", expanding=True)), params)
+        session.commit()
     except Exception:
         session.rollback()
         raise
-
-    if existing_count:
-        return True
-
-    bootstrap_cutoff = datetime.now(timezone.utc) - timedelta(minutes=2)
-    created_at = datetime.now(timezone.utc)
-    session.execute(
-        operations_dedup_statement(
-            """
-            INSERT INTO invest_notifications (
-                account_id,
-                operation_id,
-                operation_date,
-                amount,
-                created_at
-            )
-            SELECT
-                operations_dedup.account_id,
-                operations_dedup.operation_id,
-                operations_dedup.date,
-                ABS(operations_dedup.amount),
-                :created_at
-            FROM operations_dedup
-            WHERE operations_dedup.account_id = :account_id
-              AND operations_dedup.operation_type IN :operation_types
-              AND operations_dedup.state = :executed_state
-              AND operations_dedup.date < :bootstrap_cutoff
-            ON CONFLICT (account_id, operation_id) DO NOTHING
-            """
-        ).bindparams(bindparam("operation_types", expanding=True)),
-        {
-            "account_id": account_id,
-            "operation_types": DEPOSIT_OPERATION_TYPES,
-            "executed_state": EXECUTED_OPERATION_STATE,
-            "bootstrap_cutoff": bootstrap_cutoff,
-            "created_at": created_at,
-        },
-    )
-    session.commit()
     return True
 
 
-def get_pending_invest_notifications(
-    session,
-    account_id: str,
-) -> list[InvestNotificationRow] | None:
-    bootstrapped = bootstrap_invest_notifications(session, account_id)
-    if not bootstrapped:
-        return None
-
-    try:
-        rows = (
-            session.execute(
-                operations_dedup_statement(
-                    """
-                    SELECT
-                        operations_dedup.operation_id,
-                        operations_dedup.date,
-                        ABS(operations_dedup.amount) AS amount,
-                        operations_dedup.cashflow_category
-                    FROM operations_dedup
-                    LEFT JOIN invest_notifications notified
-                      ON notified.account_id = operations_dedup.account_id
-                     AND notified.operation_id = operations_dedup.operation_id
-                    WHERE operations_dedup.account_id = :account_id
-                      AND operations_dedup.operation_type IN :operation_types
-                      AND operations_dedup.state = :executed_state
-                      AND notified.operation_id IS NULL
-                    ORDER BY operations_dedup.date ASC
-                    """
-                ).bindparams(bindparam("operation_types", expanding=True)),
-                {
-                    "account_id": account_id,
-                    "operation_types": DEPOSIT_OPERATION_TYPES,
-                    "executed_state": EXECUTED_OPERATION_STATE,
-                },
-            )
-            .mappings()
-            .all()
-        )
-    except Exception:
-        session.rollback()
-        raise
-    return rows
+def get_pending_invest_notifications(session, account_id: str) -> list[InvestNotificationRow]:
+    bootstrap_invest_notifications(session, account_id)
+    # A history import can arrive *after* initialization of an empty account.
+    # Preserve pending legacy deliveries even if their operation predates the cutoff.
+    return session.execute(operations_dedup_statement("""
+        SELECT d.operation_id, d.date, ABS(d.amount) AS amount, d.currency, d.cashflow_category,
+               EXISTS (
+                   SELECT 1 FROM bot_notification_deliveries ledger
+                   WHERE ledger.notification_kind = 'invest_notification'
+                     AND ledger.notification_key = d.operation_id
+               ) AS legacy_delivery,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM bot_notification_deliveries ledger
+                   WHERE ledger.notification_kind = 'invest_notification'
+                     AND ledger.notification_key = d.operation_id
+               ) THEN EXISTS (
+                   SELECT 1 FROM operations other
+                   WHERE other.operation_id = d.operation_id AND other.account_id <> d.account_id
+                     AND other.operation_type IN :operation_types
+               ) ELSE false END AS ambiguous_delivery
+        FROM operations_dedup d
+        JOIN invest_notification_bootstraps b ON b.account_id = d.account_id
+        LEFT JOIN invest_notifications notified
+          ON notified.account_id = d.account_id AND notified.operation_id = d.operation_id
+        WHERE d.account_id = :account_id
+          AND d.operation_type IN :operation_types
+          AND d.state = :executed_state
+          AND notified.operation_id IS NULL
+          AND (d.date >= b.cutoff_at OR EXISTS (
+              SELECT 1 FROM bot_notification_deliveries ledger
+              WHERE ledger.notification_kind = 'invest_notification'
+                AND ledger.notification_key = d.operation_id
+          ))
+        ORDER BY d.date, d.operation_id
+    """).bindparams(bindparam("operation_types", expanding=True)), {
+        "account_id": account_id,
+        "operation_types": DEPOSIT_OPERATION_TYPES,
+        "executed_state": EXECUTED_OPERATION_STATE,
+    }).mappings().all()
 
 
 def set_iis_tax_deduction_category(
@@ -272,6 +261,19 @@ def mark_invest_notification_sent(
     return True
 
 
+DAILY_JOB_LEASE = timedelta(minutes=15)
+
+
+def started_job_lease_expires_at(session, *, job_name: str, run_date: date) -> datetime | None:
+    heartbeat = session.execute(text("""
+        SELECT heartbeat_at FROM bot_daily_job_runs
+        WHERE job_name = :job_name AND run_date = :run_date AND status = 'started'
+    """).columns(heartbeat_at=DateTime(timezone=True)), {
+        "job_name": job_name, "run_date": run_date,
+    }).scalar_one_or_none()
+    return heartbeat + DAILY_JOB_LEASE if heartbeat else None
+
+
 def claim_daily_job_run(
     session,
     *,
@@ -279,7 +281,7 @@ def claim_daily_job_run(
     run_date: date,
     attempt_id: str,
     now_utc: datetime | None = None,
-    lease_timeout: timedelta = timedelta(minutes=15),
+    lease_timeout: timedelta = DAILY_JOB_LEASE,
 ) -> bool | None:
     try:
         claimed_at = now_utc or datetime.now(timezone.utc)
@@ -751,6 +753,7 @@ def get_unnotified_income_events(
                     ) coupon ON ie.event_type = 'coupon'
                     WHERE ie.account_id = :account_id
                       AND ie.notified = false
+                      AND NOT ie.notification_suppressed
                     ORDER BY ie.created_at ASC
                     """
                     ),

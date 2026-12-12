@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import random
 from datetime import date, datetime, timedelta
-from decimal import Decimal
 
 from financetracker.bot.month_templates import MonthContext, render_month_text
-from financetracker.domain.assets import build_logical_asset_id
 from financetracker.domain.rebalance import (
     instrument_type_to_group,
 )
 from financetracker.domain.performance import (
+    valuation_bounds,
+    as_utc,
     compute_cost_basis_pnl_pct,
     compute_period_delta_excluding_external_flow,
 )
@@ -40,12 +40,10 @@ from financetracker.bot.runtime import (
     PLAN_ANNUAL_CONTRIB_RUB,
     REPORTING_ACCOUNT_UNAVAILABLE_TEXT,
     TZ,
-    db_session,
-    decimal_to_str,
+    read_report_session as db_session,
     fmt_decimal_rub,
     fmt_pct,
     fmt_rub,
-    normalize_decimal,
     local_reporting_bounds_utc,
 )
 from financetracker.bot.today_report import build_today_report
@@ -226,7 +224,7 @@ def compute_positions_diff_grouped(
     end_snapshot = snapshot_bounds[-1]
     start_snapshot_id = start_snapshot["id"]
     end_snapshot_id = end_snapshot["id"]
-    show_new_block = start_snapshot["snapshot_date"] == date(from_dt.year, 1, 1)
+    show_new_block = start_snapshot["snapshot_date"] == date(as_utc(from_dt).astimezone(TZ).year, 1, 1)
 
     rows = get_positions_diff_rows(
         session,
@@ -296,6 +294,10 @@ def build_today_summary() -> str:
     return build_today_report()
 
 
+class SummaryUnavailable(str):
+    """Show a diagnostic on demand, while allowing scheduled runs to retry."""
+
+
 def build_week_summary() -> str:
     now_local = datetime.now(TZ)
     week_start_date = now_local.date() - timedelta(days=now_local.weekday())
@@ -309,11 +311,13 @@ def build_week_summary() -> str:
     with db_session() as session:
         account_id = resolve_reporting_account_id(session)
         if account_id is None:
-            return REPORTING_ACCOUNT_UNAVAILABLE_TEXT
+            return SummaryUnavailable(REPORTING_ACCOUNT_UNAVAILABLE_TEXT)
 
         latest_snap = get_latest_snapshot_with_id(session, account_id)
-        if not latest_snap:
-            return "Пока нет ни одного снапшота портфеля."
+        if not latest_snap or latest_snap["total_value"] is None:
+            return SummaryUnavailable("Пока нет оценки портфеля.")
+        if latest_snap.get("currency") != "RUB":
+            return SummaryUnavailable("Нет рублёвой оценки портфеля.")
 
         if week_start_date.month == week_end_date.month:
             month_name = MONTHS_RU.get(week_end_date.month, str(week_end_date.month))
@@ -326,37 +330,26 @@ def build_week_summary() -> str:
                 f"{week_end_date.day} {end_month_name} {week_end_date.year}"
             )
 
-        current_value = float(latest_snap["total_value"]) if latest_snap["total_value"] is not None else 0.0
+        current_value = float(latest_snap["total_value"]) if latest_snap["total_value"] is not None else None
         start_row = get_last_snapshot_before_date(session, account_id, week_start_date)
-        start_val_row = start_row["total_value"] if start_row is not None else None
-        start_value = float(start_val_row) if start_val_row is not None else 0.0
-        net_external_flow_week = get_net_external_flow_for_period(
-            session,
-            account_id,
-            week_start,
-            week_end_exclusive,
-        )
-
-        week_delta_abs = None
-        week_delta_pct = None
-        if start_val_row is not None and start_value != 0:
-            week_delta_abs, week_delta_pct = compute_period_delta_excluding_external_flow(
-                start_value,
-                current_value,
-                net_external_flow_week,
+        week_delta_abs = week_delta_pct = None
+        if start_row and start_row.get("currency") == "RUB" and start_row.get("total_value") is not None:
+            net_external_flow_week = get_net_external_flow_for_period(
+                session, account_id,
+                *valuation_bounds(start_row["snapshot_at"], latest_snap["snapshot_at"]), currency="RUB",
             )
-        elif start_val_row is None:
-            week_delta_abs = current_value - net_external_flow_week
-            week_delta_pct = 0.0
+            week_delta_abs, week_delta_pct = compute_period_delta_excluding_external_flow(
+                float(start_row["total_value"]), current_value, net_external_flow_week,
+            )
 
-        dep_week = get_deposits_for_period(session, account_id, week_start, week_end_exclusive)
-        coupons, dividends = get_income_for_period(session, account_id, week_start, week_end)
+        dep_week = get_deposits_for_period(session, account_id, week_start, week_end_exclusive, currency="RUB")
+        coupons, dividends = get_income_for_period(session, account_id, week_start, week_end, currency="RUB")
         iis_tax_deductions = get_iis_tax_deductions_for_period(
-            session, account_id, week_start, week_end_exclusive
+            session, account_id, week_start, week_end_exclusive, currency="RUB"
         )
-        commissions = get_commissions_for_period(session, account_id, week_start, week_end)
-        taxes = get_taxes_for_period(session, account_id, week_start, week_end)
-        tax_refunds = get_tax_refunds_for_period(session, account_id, week_start, week_end)
+        commissions = get_commissions_for_period(session, account_id, week_start, week_end, currency="RUB")
+        taxes = get_taxes_for_period(session, account_id, week_start, week_end, currency="RUB")
+        tax_refunds = get_tax_refunds_for_period(session, account_id, week_start, week_end, currency="RUB")
         income_by_currency = get_income_currency_breakdown_for_period(
             session, account_id, week_start, week_end
         )
@@ -365,7 +358,7 @@ def build_week_summary() -> str:
             date(week_end_date.year, 1, 1),
             date(week_end_date.year + 1, 1, 1),
         )
-        dep_year = get_deposits_for_period(session, account_id, year_start, week_end_exclusive)
+        dep_year = get_deposits_for_period(session, account_id, year_start, week_end_exclusive, currency="RUB")
 
         plan = PLAN_ANNUAL_CONTRIB_RUB
         plan_pct = (dep_year / plan * 100.0) if plan > 0 else 0.0
@@ -384,10 +377,13 @@ def build_week_summary() -> str:
         taxes=fmt_decimal_rub(taxes),
     )
 
-    return append_income_currency_breakdown(
+    summary = append_income_currency_breakdown(
         append_tax_refund_line(render_week_text(ctx), tax_refunds),
         income_by_currency,
     )
+    if week_delta_abs is None:
+        summary += "\n⚠️ Для расчёта изменения не хватает оценки портфеля."
+    return summary
 
 
 def build_month_summary() -> str:
@@ -414,27 +410,27 @@ def build_month_summary() -> str:
     with db_session() as session:
         account_id = resolve_reporting_account_id(session)
         if account_id is None:
-            return REPORTING_ACCOUNT_UNAVAILABLE_TEXT
+            return SummaryUnavailable(REPORTING_ACCOUNT_UNAVAILABLE_TEXT)
 
         dep_month = get_deposits_for_period(
             session,
             account_id=account_id,
             start_dt=month_start_dt,
-            end_dt=month_end_exclusive,
+            end_dt=month_end_exclusive, currency="RUB",
         )
         net_external_flow_month = get_net_external_flow_for_period(
             session,
             account_id=account_id,
             start_dt=month_start_dt,
-            end_dt=month_end_exclusive,
+            end_dt=month_end_exclusive, currency="RUB",
         )
-        coupons, dividends = get_income_for_period(session, account_id, month_start_dt, month_end_dt)
+        coupons, dividends = get_income_for_period(session, account_id, month_start_dt, month_end_dt, currency="RUB")
         iis_tax_deductions = get_iis_tax_deductions_for_period(
-            session, account_id, month_start_dt, month_end_exclusive
+            session, account_id, month_start_dt, month_end_exclusive, currency="RUB"
         )
-        commissions = get_commissions_for_period(session, account_id, month_start_dt, month_end_dt)
-        taxes = get_taxes_for_period(session, account_id, month_start_dt, month_end_dt)
-        tax_refunds = get_tax_refunds_for_period(session, account_id, month_start_dt, month_end_dt)
+        commissions = get_commissions_for_period(session, account_id, month_start_dt, month_end_dt, currency="RUB")
+        taxes = get_taxes_for_period(session, account_id, month_start_dt, month_end_dt, currency="RUB")
+        tax_refunds = get_tax_refunds_for_period(session, account_id, month_start_dt, month_end_dt, currency="RUB")
         income_by_currency = get_income_currency_breakdown_for_period(
             session, account_id, month_start_dt, month_end_dt
         )
@@ -442,9 +438,26 @@ def build_month_summary() -> str:
             session,
             account_id=account_id,
             start_dt=local_reporting_bounds_utc(year_start, next_year_start)[0],
-            end_dt=month_end_exclusive,
+            end_dt=month_end_exclusive, currency="RUB",
         )
         start_snap, end_snap = get_month_snapshots(session, account_id, year, month)
+        delta_abs = delta_pct = current_value = None
+        valuation_at = (end_snap or {}).get("snapshot_at")
+        start_at = (start_snap or {}).get("snapshot_at")
+        if end_snap and end_snap.get("total_value") is not None and end_snap.get("currency") == "RUB":
+            current_value = float(end_snap["total_value"])
+        if (
+            current_value is not None and start_at and valuation_at
+            and start_snap.get("currency") == "RUB" and start_snap.get("total_value") is not None
+            and as_utc(start_at) < as_utc(valuation_at)
+        ):
+            # SQL reads [start, end), but a valuation includes operations at its exact instant.
+            valuation_flow = get_net_external_flow_for_period(
+                session, account_id, *valuation_bounds(start_at, valuation_at), currency="RUB",
+            )
+            delta_abs, delta_pct = compute_period_delta_excluding_external_flow(
+                float(start_snap["total_value"]), current_value, valuation_flow,
+            )
 
         start_positions = []
         end_positions = []
@@ -468,21 +481,6 @@ def build_month_summary() -> str:
             status_phrase = random.choice(PHRASES_ON_TRACK)
         else:
             status_phrase = random.choice(PHRASES_BEHIND)
-
-    delta_abs = None
-    delta_pct = None
-    current_value = 0.0
-    if end_snap:
-        current_value = float(end_snap["total_value"])
-
-    if start_snap and end_snap:
-        start_val = float(start_snap["total_value"])
-        end_val = float(end_snap["total_value"])
-        delta_abs, delta_pct = compute_period_delta_excluding_external_flow(
-            start_val,
-            end_val,
-            net_external_flow_month,
-        )
 
     month_name = MONTHS_RU.get(month, str(month))
     month_year_label = f"{month_name} {year}"
@@ -508,290 +506,21 @@ def build_month_summary() -> str:
         append_tax_refund_line(render_month_text(ctx), tax_refunds),
         income_by_currency,
     )
-    if end_snap:
+    month_text += (
+        f"\nЧистый поток за календарный месяц {fmt_rub(net_external_flow_month)}"
+        f" (выводы {fmt_rub(dep_month - net_external_flow_month)})."
+    )
+    if current_value is not None and valuation_at:
+        month_text += f"\nОценка и результат на {as_utc(valuation_at).astimezone(TZ):%d.%m.%Y %H:%M:%S %Z}."
+    if delta_abs is None:
+        month_text += "\n⚠️ Недостаточно сопоставимых оценок для расчёта изменения."
+    if end_snap and current_value is not None:
         diff_lines = compute_positions_diff_lines(start_positions, end_positions)
         if diff_lines:
             month_text += "\n\n📦 Изменения позиций за месяц\n" + "\n".join(diff_lines)
 
-    return month_text
+    return month_text if current_value is not None else SummaryUnavailable(month_text)
 
-
-def _resolve_monthly_asset_identity(
-    row: dict,
-    *,
-    alias_by_instrument_uid: dict[str, dict],
-    alias_by_figi: dict[str, dict],
-) -> dict[str, str | None]:
-    instrument_uid = row.get("instrument_uid")
-    figi = row.get("figi")
-    alias_row = None
-    if instrument_uid:
-        alias_row = alias_by_instrument_uid.get(instrument_uid)
-    if alias_row is None and figi:
-        alias_row = alias_by_figi.get(figi)
-
-    asset_uid = row.get("asset_uid") or (alias_row.get("asset_uid") if alias_row is not None else None)
-    ticker = (row.get("ticker") or "").strip()
-    if not ticker and alias_row is not None:
-        ticker = (alias_row.get("ticker") or "").strip()
-    if not ticker and figi:
-        ticker = figi
-
-    name = (row.get("name") or row.get("instrument_name") or "").strip()
-    if not name and alias_row is not None:
-        name = (alias_row.get("name") or "").strip()
-    if not name:
-        name = ticker or (figi or "")
-
-    logical_asset_id = build_logical_asset_id(
-        asset_uid=asset_uid,
-        instrument_uid=instrument_uid,
-        figi=figi,
-    ) or ticker or figi or name
-
-    return {
-        "logical_asset_id": logical_asset_id,
-        "asset_uid": asset_uid,
-        "instrument_uid": instrument_uid,
-        "figi": figi,
-        "ticker": ticker,
-        "name": name,
-    }
-
-
-def _build_monthly_position_flow_groups(
-    start_positions: list[dict],
-    end_positions: list[dict],
-    *,
-    alias_by_instrument_uid: dict[str, dict],
-    alias_by_figi: dict[str, dict],
-) -> dict[str, list[dict]]:
-    def _key(row: dict) -> str:
-        identity = _resolve_monthly_asset_identity(
-            row,
-            alias_by_instrument_uid=alias_by_instrument_uid,
-            alias_by_figi=alias_by_figi,
-        )
-        return str(identity["logical_asset_id"] or identity["ticker"] or identity["figi"] or "")
-
-    def _quantity(row: dict) -> Decimal:
-        return normalize_decimal(row.get("quantity"))
-
-    def _position_value(row: dict) -> Decimal:
-        return normalize_decimal(row.get("position_value"))
-
-    def _record(start_row, end_row):
-        source_row = end_row or start_row or {}
-        identity = _resolve_monthly_asset_identity(
-            source_row,
-            alias_by_instrument_uid=alias_by_instrument_uid,
-            alias_by_figi=alias_by_figi,
-        )
-        start_qty = _quantity(start_row) if start_row is not None else Decimal("0")
-        end_qty = _quantity(end_row) if end_row is not None else Decimal("0")
-        start_value = _position_value(start_row) if start_row is not None else Decimal("0")
-        end_value = _position_value(end_row) if end_row is not None else Decimal("0")
-        return {
-            "logical_asset_id": identity["logical_asset_id"],
-            "ticker": identity["ticker"],
-            "name": identity["name"],
-            "instrument_type": source_row.get("instrument_type") or "",
-            "start_qty": decimal_to_str(start_qty),
-            "end_qty": decimal_to_str(end_qty),
-            "delta_qty": decimal_to_str(end_qty - start_qty),
-            "start_value": decimal_to_str(start_value),
-            "end_value": decimal_to_str(end_value),
-            "delta_value": decimal_to_str(end_value - start_value),
-        }
-
-    start_map: dict[str, dict] = {}
-    end_map: dict[str, dict] = {}
-    for row in start_positions:
-        start_map[_key(row)] = row
-    for row in end_positions:
-        end_map[_key(row)] = row
-
-    grouped = {
-        "new": [],
-        "closed": [],
-        "increased": [],
-        "decreased": [],
-    }
-
-    for key in sorted(set(start_map.keys()) | set(end_map.keys())):
-        start_row = start_map.get(key)
-        end_row = end_map.get(key)
-        start_qty = _quantity(start_row) if start_row is not None else Decimal("0")
-        end_qty = _quantity(end_row) if end_row is not None else Decimal("0")
-
-        if start_qty == 0 and end_qty == 0:
-            continue
-
-        record = _record(start_row, end_row)
-        if start_qty == 0 and end_qty > 0:
-            grouped["new"].append(record)
-        elif start_qty > 0 and end_qty == 0:
-            grouped["closed"].append(record)
-        elif end_qty > start_qty:
-            grouped["increased"].append(record)
-        elif end_qty < start_qty:
-            grouped["decreased"].append(record)
-
-    for bucket in grouped.values():
-        bucket.sort(
-            key=lambda row: (
-                -normalize_decimal(row["delta_value"]).copy_abs(),
-                row["ticker"],
-                row["name"],
-            ),
-        )
-
-    return grouped
-
-
-def _build_monthly_instrument_payload(
-    eod_rows: list[dict],
-    *,
-    alias_by_instrument_uid: dict[str, dict],
-    alias_by_figi: dict[str, dict],
-) -> tuple[list[dict], dict[str, list[dict]]]:
-    grouped: dict[str, dict] = {}
-
-    for row in eod_rows:
-        snapshot_date = row.get("snapshot_date")
-        if snapshot_date is None:
-            continue
-
-        identity = _resolve_monthly_asset_identity(
-            row,
-            alias_by_instrument_uid=alias_by_instrument_uid,
-            alias_by_figi=alias_by_figi,
-        )
-        logical_asset_id = str(identity["logical_asset_id"] or identity["ticker"] or identity["figi"] or "")
-        if not logical_asset_id:
-            continue
-
-        point = {
-            "date": snapshot_date.isoformat(),
-            "snapshot_id": row.get("snapshot_id"),
-            "quantity": decimal_to_str(row.get("quantity")),
-            "position_value": decimal_to_str(row.get("position_value")),
-            "expected_yield": decimal_to_str(row.get("expected_yield")),
-            "expected_yield_pct": decimal_to_str(row.get("expected_yield_pct")),
-            "weight_pct": decimal_to_str(row.get("weight_pct")),
-        }
-
-        entry = grouped.get(logical_asset_id)
-        if entry is None:
-            entry = {
-                "logical_asset_id": logical_asset_id,
-                "asset_uid": identity["asset_uid"],
-                "instrument_uid": identity["instrument_uid"],
-                "figi": identity["figi"],
-                "ticker": identity["ticker"],
-                "name": identity["name"],
-                "instrument_type": row.get("instrument_type") or "",
-                "series": [],
-            }
-            grouped[logical_asset_id] = entry
-
-        entry["series"].append(point)
-
-    payload_rows: list[dict] = []
-    for entry in grouped.values():
-        series = sorted(entry["series"], key=lambda point: point["date"])
-        values = [normalize_decimal(point["position_value"]) for point in series if point.get("position_value") is not None]
-        if not values:
-            continue
-
-        min_index = min(range(len(series)), key=lambda idx: normalize_decimal(series[idx]["position_value"]))
-        max_index = max(range(len(series)), key=lambda idx: normalize_decimal(series[idx]["position_value"]))
-        end_index = len(series) - 1
-        min_yield_index = min(range(len(series)), key=lambda idx: normalize_decimal(series[idx]["expected_yield"]) if series[idx].get("expected_yield") is not None else Decimal("0"))
-        max_yield_index = max(range(len(series)), key=lambda idx: normalize_decimal(series[idx]["expected_yield"]) if series[idx].get("expected_yield") is not None else Decimal("0"))
-
-        min_value = normalize_decimal(series[min_index]["position_value"])
-        max_value = normalize_decimal(series[max_index]["position_value"])
-        end_value = normalize_decimal(series[end_index]["position_value"])
-
-        min_expected_yield = normalize_decimal(series[min_yield_index]["expected_yield"]) if series[min_yield_index].get("expected_yield") is not None else Decimal("0")
-        max_expected_yield = normalize_decimal(series[max_yield_index]["expected_yield"]) if series[max_yield_index].get("expected_yield") is not None else Decimal("0")
-        end_expected_yield = normalize_decimal(series[end_index]["expected_yield"]) if series[end_index].get("expected_yield") is not None else Decimal("0")
-
-        stats = {
-            "eod_min_position_value": decimal_to_str(min_value),
-            "eod_min_position_value_date": series[min_index]["date"],
-            "eod_min_expected_yield": decimal_to_str(min_expected_yield),
-            "eod_min_expected_yield_pct": decimal_to_str(series[min_yield_index]["expected_yield_pct"]) if series[min_yield_index].get("expected_yield_pct") is not None else None,
-            "eod_min_expected_yield_date": series[min_yield_index]["date"],
-            "eod_max_position_value": decimal_to_str(max_value),
-            "eod_max_position_value_date": series[max_index]["date"],
-            "eod_max_expected_yield": decimal_to_str(max_expected_yield),
-            "eod_max_expected_yield_pct": decimal_to_str(series[max_yield_index]["expected_yield_pct"]) if series[max_yield_index].get("expected_yield_pct") is not None else None,
-            "eod_max_expected_yield_date": series[max_yield_index]["date"],
-            "eod_end_position_value": decimal_to_str(end_value),
-            "eod_end_position_value_date": series[end_index]["date"],
-            "eod_end_expected_yield": decimal_to_str(end_expected_yield),
-            "eod_end_expected_yield_pct": decimal_to_str(series[end_index]["expected_yield_pct"]) if series[end_index].get("expected_yield_pct") is not None else None,
-            "eod_end_expected_yield_date": series[end_index]["date"],
-            "max_rise_abs": decimal_to_str(max_value - min_value),
-            "max_drawdown_abs": decimal_to_str(min_value - max_value),
-        }
-
-        payload_rows.append(
-            {
-                "logical_asset_id": entry["logical_asset_id"],
-                "asset_uid": entry["asset_uid"],
-                "instrument_uid": entry["instrument_uid"],
-                "figi": entry["figi"],
-                "ticker": entry["ticker"],
-                "name": entry["name"],
-                "instrument_type": entry["instrument_type"],
-                "series": series,
-                "stats": stats,
-            }
-        )
-
-    payload_rows.sort(
-        key=lambda item: normalize_decimal(item["series"][-1]["position_value"]),
-        reverse=True,
-    )
-
-    top_growth = []
-    top_drawdown = []
-    for item in payload_rows:
-        stats = item["stats"]
-        top_growth.append(
-            {
-                "logical_asset_id": item["logical_asset_id"],
-                "ticker": item["ticker"],
-                "name": item["name"],
-                "metric_kind": "growth",
-                "rise_abs": stats["max_rise_abs"],
-                "start_date": stats["eod_min_position_value_date"],
-                "end_date": stats["eod_max_position_value_date"],
-                "end_expected_yield": stats["eod_max_expected_yield"],
-                "end_expected_yield_pct": stats["eod_max_expected_yield_pct"],
-            }
-        )
-        top_drawdown.append(
-            {
-                "logical_asset_id": item["logical_asset_id"],
-                "ticker": item["ticker"],
-                "name": item["name"],
-                "metric_kind": "drawdown",
-                "drawdown_abs": stats["max_drawdown_abs"],
-                "start_date": stats["eod_max_position_value_date"],
-                "end_date": stats["eod_min_position_value_date"],
-                "end_expected_yield": stats["eod_min_expected_yield"],
-                "end_expected_yield_pct": stats["eod_min_expected_yield_pct"],
-            }
-        )
-
-    top_growth.sort(key=lambda row: normalize_decimal(row["rise_abs"]).copy_abs(), reverse=True)
-    top_drawdown.sort(key=lambda row: normalize_decimal(row["drawdown_abs"]))
-
-    return payload_rows, {"top_growth": top_growth[:10], "top_drawdown": top_drawdown[:10]}
 
 def build_structure_text() -> str:
     with db_session() as session:
@@ -808,8 +537,13 @@ def build_structure_text() -> str:
     if not positions:
         return "В последнем снапшоте нет позиций."
 
+    if snap.get("total_value") is None or snap.get("currency", "RUB") != "RUB":
+        return "Не хватает рублёвой оценки портфеля."
     snap_date: date = snap["snapshot_date"]
     total_value = float(snap["total_value"])
+    excluded = {str(row.get("currency", "RUB") or "UNKNOWN").strip().upper() for row in positions} - {"RUB"}
+    if excluded:
+        positions = [row for row in positions if str(row.get("currency") or "").strip().upper() == "RUB"]
     groups: dict[str, dict] = {}
     for pos in positions:
         instr_type = pos.get("instrument_type")
@@ -874,6 +608,8 @@ def build_structure_text() -> str:
         f"(на {snap_date.isoformat()})"
     )
     lines.append("")
+    if excluded:
+        lines.append("⚠️ Из рублёвых итогов по бумагам исключены позиции без курса: " + ", ".join(sorted(excluded)))
     lines.append("Сводка по типам:")
 
     for group in group_list:

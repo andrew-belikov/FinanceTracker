@@ -10,10 +10,14 @@
 ## Назначение и граница
 
 Payload — сериализованный детерминированный снимок фактов monthly report. Он
-строится reporter напрямую из read-only PostgreSQL queries и не передаётся bot
+строится reporter в новой транзакции PostgreSQL `REPEATABLE READ, READ ONLY` и не передаётся bot
 по HTTP: bot получает готовый PDF. Renderer MUST NOT открывать DB session.
 Narrative получает производный bounded `monthly_ai_input.v1`; AI output не
 изменяет financial facts payload.
+
+Вызов `build_monthly_report_payload` должен быть первым чтением в сессии.
+`create_monthly_report_payload` закрывает её до обращения к модели, отрисовки
+и сетевой передачи отчёта. Изоляция остальных сессий сохраняется.
 
 ## Представление данных
 
@@ -63,8 +67,11 @@ Narrative получает производный bounded `monthly_ai_input.v1`;
 3. `positions_current` эквивалентен `positions_month_end` в текущей v1.
 4. `net_external_flow = deposits - withdrawals` для base currency.
 5. `total_income_net = income_net + iis_tax_deduction_income`.
-6. `period_pnl_abs = end_value - start_value - net_external_flow`, когда все
-   operands доступны. `period_twr_pct` — отдельно рассчитанная time-weighted
+6. При наличии предыдущей оценки и совпадении потоков
+   `period_pnl_abs = end_value - start_value - net_external_flow`.
+   Без предыдущей оценки база — первая точка месяца, её потоки не вычитаются.
+   Если рассчитанный по календарю результат расходится с результатом на момент
+   оценки, `period_pnl_abs` и `period_pnl_pct` равны `null`. `period_twr_pct` — отдельно рассчитанная time-weighted
    return и не заменяется этой формулой.
 7. `day_pnl` использует previous snapshot boundary и flows интервала
    `(previous_snapshot_date, current_snapshot_date]`; первый point не
@@ -76,10 +83,41 @@ Narrative получает производный bounded `monthly_ai_input.v1`;
 10. AI narrative MAY отсутствовать или использовать deterministic fallback;
     `meta.has_ai_narrative` сообщает фактический source и не меняет цифры.
 
+## Расчёт на момент оценки и валюты
+
+Дополнительные поля не обязательны для ранее созданных документов v1.
+Новые потребители используют их при наличии.
+
+- `deposits`, `withdrawals` и `net_external_flow` описывают календарный месяц.
+  В `summary_metrics` поле `valuation_at` задаёт момент конечной оценки.
+  `valuation_net_external_flow` содержит собственные взносы минус выводы
+  строго после начальной оценки и до конечной включительно. Вычет ИИС остаётся
+  доходом. `valuation_pnl_abs = end_value - start_value - valuation_net_external_flow`.
+  `valuation_pnl_pct` вычисляется относительно ненулевой базы.
+  Без второй оценки оба показателя результата равны `null`.
+- Для каждого дня `valuation_net_external_flow` учитывает операции за интервал
+  `(предыдущий snapshot_at, текущий snapshot_at]`. Без предыдущей оценки поле
+  равно нулю. `valuation_day_pnl` исключает этот поток из разницы оценок.
+  Первая точка ряда сохраняет технический ноль и не участвует в выборе
+  лучшего и худшего дня. Подписи графика, сводка и статистика используют
+  одинаковые результаты на момент оценки. TWR использует те же границы.
+- `income_by_asset` группируется по активу, типу события и валюте.
+  Поле `currency` указывает единицу суммы, отсутствие трактуется как
+  `UNKNOWN`. Таблицы и вход текстовой модели показывают исходные номиналы.
+  Удержания и возвраты по выплатам учитываются по дате операции даже при
+  отсутствии выплаты в тот же день.
+- Для рублёвых разрезов актив исключается целиком, если у его позиций
+  встречается валюта цены, отличная от RUB, включая `UNKNOWN`.
+  `data_quality.excluded_position_currencies` перечисляет такие валюты.
+  Это ограничивает сравнение позиций и сверку, итоговая брокерская оценка
+  сохраняется без пересчёта.
+
 ## Failure semantics
 
 Builder fail-closed, если account нельзя определить, отсутствует end/daily
-snapshot, период вне `1900..2100`/`1..12`, обязательная relation/query сломана
+snapshot, отсутствует сумма или время оценки начального либо дневного
+снимка, валюта портфеля отличается от RUB, последняя точка расходится с
+итоговым снимком, период вне `1900..2100`/`1..12`, обязательная relation/query сломана
 или nominal income требует неявного сложения валют. Частичный payload не
 возвращается. На HTTP-границе request/data error преобразуется в documented
 `400`, render/pipeline failure — в `500`.

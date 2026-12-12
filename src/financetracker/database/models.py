@@ -243,6 +243,7 @@ class IncomeEvent(Base):
     net_amount = Column(Numeric(18, 2), nullable=False)
     net_yield_pct = Column(Numeric(9, 4), nullable=False)
     notified = Column(Boolean, default=False, nullable=False)
+    notification_suppressed = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 

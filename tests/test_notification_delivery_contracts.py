@@ -29,6 +29,7 @@ class IncomeAndInvestNotificationContractTests(unittest.IsolatedAsyncioTestCase)
             "id": 17,
             "figi": "FIGI1",
             "event_type": "coupon",
+            "currency": "RUB",
             "net_amount": Decimal("100"),
             "net_yield_pct": Decimal("1.25"),
             "coupon_period_days": 182,
@@ -54,6 +55,7 @@ class IncomeAndInvestNotificationContractTests(unittest.IsolatedAsyncioTestCase)
         row = {
             "operation_id": "deposit-1",
             "date": datetime(2026, 8, 14, 8, 0),
+            "currency": "RUB",
             "amount": Decimal("10000"),
             "cashflow_category": None,
         }
@@ -201,6 +203,7 @@ class RecipientLedgerBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "id": 17,
             "figi": "FIGI1",
             "event_type": "coupon",
+            "currency": "RUB",
             "net_amount": Decimal("100"),
             "net_yield_pct": Decimal("1.25"),
             "coupon_period_days": 182,
@@ -236,8 +239,10 @@ class RecipientLedgerBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invest_stale_started_claim_recovers_after_pre_send_crash(self):
         row = {
+            "legacy_delivery": True,
             "operation_id": "deposit-1",
             "date": datetime(2026, 8, 14, 8, 0),
+            "currency": "RUB",
             "amount": Decimal("10000"),
             "cashflow_category": None,
         }

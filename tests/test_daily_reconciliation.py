@@ -221,7 +221,7 @@ class DailyRepositoryTests(unittest.TestCase):
 
     def test_cash_reads_exact_bounds_and_includes_taxes_only_once(self):
         session = Mock()
-        rows = [dict(figi="bond", operation_type=typ, amount=amount, cashflow_category=None) for typ, amount in
+        rows = [dict(figi="bond", operation_type=typ, amount=amount, cashflow_category=None, currency="RUB") for typ, amount in
                 (("OPERATION_TYPE_COUPON", D("20")), ("OPERATION_TYPE_BOND_TAX", D("-3")),
                  ("OPERATION_TYPE_TAX", D("2")), ("OPERATION_TYPE_BUY", D("-50")))]
         session.execute.return_value.mappings.return_value.all.return_value = rows
@@ -257,6 +257,7 @@ class TodayReportTests(unittest.TestCase):
         self.bounds = Mock(return_value=list(events))
         with (patch.object(today_report, "db_session", return_value=nullcontext(Mock())),
               patch.object(today_report, "resolve_reporting_account_id", return_value="a"),
+              patch.object(today_report, "has_operations_through", return_value=True),
               patch.object(today_report, "load_today_day", return_value=day or report_day()),
               patch.object(today_report, "get_daily_report_events", self.bounds),
               patch.object(today_report, "get_net_external_contributions", return_value=contributions),
@@ -267,6 +268,22 @@ class TodayReportTests(unittest.TestCase):
         text = self.render()
         self.assertIn("Результат за всё время по текущей оценке: 0,00 ₽ (0,00%)", text)
         self.assertEqual(self.bounds.call_args.kwargs, {"start": START, "end": END})
+
+    def test_pending_operations_hide_both_daily_and_lifetime_change(self):
+        with (patch.object(today_report, "db_session", return_value=nullcontext(Mock())),
+              patch.object(today_report, "resolve_reporting_account_id", return_value="a"),
+              patch.object(today_report, "load_today_day", return_value=report_day()),
+              patch.object(today_report, "has_operations_through", return_value=False) as ready,
+              patch.object(today_report, "get_daily_report_events") as events,
+              patch.object(today_report, "get_net_external_contributions") as contributions):
+            text = today_report.build_today_report()
+        self.assertIn("Портфель на", text)
+        self.assertIn(today_report.OPERATIONS_PENDING, text)
+        self.assertNotIn("Изменение:", text)
+        self.assertNotIn("за всё время", text)
+        self.assertEqual(ready.call_args.args[1:], ("a", END))
+        events.assert_not_called()
+        contributions.assert_not_called()
 
     def test_snapshot_gap_excludes_full_interval_flow(self):
         day = report_day()

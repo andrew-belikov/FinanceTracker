@@ -1,32 +1,8 @@
-import ast
 import unittest
-from copy import deepcopy
 from decimal import Decimal
-from pathlib import Path
 
 from financetracker.reporting.narrative import build_deterministic_monthly_narrative
-
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PAYLOAD_AI_INPUT_FILE = PROJECT_ROOT / "src" / "financetracker" / "reporting" / "payload_ai_input.py"
-REPORT_RENDER_FILE = PROJECT_ROOT / "src" / "financetracker" / "reporting" / "report_render.py"
-
-
-def load_function(path, name, namespace):
-    module_ast = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    node = next(node for node in module_ast.body if isinstance(node, ast.FunctionDef) and node.name == name)
-    copied = deepcopy(node)
-    copied.returns = None
-    for arg in (*copied.args.args, *copied.args.kwonlyargs):
-        arg.annotation = None
-    exec(compile(ast.Module(body=[copied], type_ignores=[]), str(path), "exec"), namespace)
-    return namespace[name]
-
-
-def display_rub(value, *, precision=0):
-    if value is None:
-        return "—"
-    return f"{Decimal(str(value)):.{precision}f} ₽"
+from financetracker.reporting.payload_ai_input import _build_overview_facts, _build_cashflow_facts
 
 
 def build_payload():
@@ -68,18 +44,8 @@ def build_payload():
 
 class TaxRefundReportingTests(unittest.TestCase):
     def test_ai_facts_keep_refund_separate_from_tax_expense(self):
-        namespace = {
-            "Any": object,
-            "_display_rub": display_rub,
-            "_to_decimal": lambda value: Decimal(str(value or 0)),
-            "fmt_decimal_rub": lambda value, precision=0: display_rub(value, precision=precision),
-            "fmt_pct": lambda value, precision=2: f"{value:.{precision}f}%",
-            "_format_display_date": lambda value: value,
-            "DEFAULT_AI_TOP_LIMIT": 5,
-        }
-        overview = load_function(PAYLOAD_AI_INPUT_FILE, "_build_overview_facts", namespace)(build_payload())
-        cashflow = load_function(PAYLOAD_AI_INPUT_FILE, "_build_cashflow_facts", namespace)(build_payload())
-
+        overview = _build_overview_facts(build_payload())
+        cashflow = _build_cashflow_facts(build_payload())
         self.assertEqual(overview["taxes"], "12.10 ₽")
         self.assertEqual(overview["tax_refunds"], "18.00 ₽")
         self.assertEqual(cashflow["taxes"], "12.10 ₽")

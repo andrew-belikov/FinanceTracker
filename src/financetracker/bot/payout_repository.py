@@ -30,6 +30,9 @@ def get_payout_calendar_events(
                         WHERE previous.account_id = pce.account_id
                           AND previous.figi = pce.figi
                           AND previous.event_type = 'coupon'
+                          AND previous.instrument_uid IS NOT DISTINCT FROM pce.instrument_uid
+                          AND previous.currency = pce.currency
+                          AND pce.currency NOT IN ('', 'UNKNOWN')
                           AND previous.payment_date < pce.payment_date
                           AND previous.amount_per_unit > 0
                         ORDER BY previous.payment_date DESC, previous.id DESC
@@ -41,6 +44,8 @@ def get_payout_calendar_events(
                         FROM portfolio_positions pp
                         JOIN portfolio_snapshots ps ON ps.id = pp.snapshot_id
                         WHERE ps.account_id = pce.account_id AND pp.figi = pce.figi
+                          AND pp.currency = pce.currency
+                          AND pce.currency NOT IN ('', 'UNKNOWN')
                         ORDER BY ps.snapshot_date DESC, ps.snapshot_at DESC, ps.id DESC
                         LIMIT 1
                     ) AS cost_basis

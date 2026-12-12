@@ -6,8 +6,12 @@ from financetracker.bot.financials_repository import get_income_currency_breakdo
 from financetracker.bot.intraday_daily_push import _pct, _rub, _stamp, build_intraday_daily_push_payload_from_day
 from financetracker.bot.performance_service import append_income_currency_breakdown
 from financetracker.bot.reporting_account import resolve_reporting_account_id
-from financetracker.bot.runtime import REPORTING_ACCOUNT_UNAVAILABLE_TEXT, TZ, db_session
+from financetracker.bot.runtime import REPORTING_ACCOUNT_UNAVAILABLE_TEXT, TZ, read_report_session as db_session
+from financetracker.database.operation_sync import has_operations_through
 from financetracker.domain.daily_change import decimal
+
+
+OPERATIONS_PENDING = "Операции ещё загружаются. Изменение портфеля пока не рассчитано."
 
 
 def load_today_inputs(session):
@@ -19,11 +23,13 @@ def load_today_inputs(session):
     if day is None:
         return "Пока нет ни одного снапшота портфеля."
     current = day.snapshots[-1]
-    if current.currency.upper() != "RUB":
+    if current.currency.upper() != "RUB" or (day.baseline and day.baseline.currency.upper() != "RUB"):
         return "Дневная расшифровка для валюты этого счёта пока не поддерживается; пересчёт валют не выполнялся."
     if current.total_value is None:
         return "Последний снимок не содержит стоимости портфеля; результат не рассчитан."
     start, end = report_bounds(day)
+    if not has_operations_through(session, account, end):
+        return day, None
     events = get_daily_report_events(session, account, day.observed_date, current.currency, start=start, end=end)
     return day, events
 
@@ -42,7 +48,9 @@ def build_today_report():
         day, events = inputs
         account = day.account_id
         current = day.snapshots[-1]
-        contributions = decimal(get_net_external_contributions(session, account, current.currency))
+        if events is None:
+            return f"Портфель на {_stamp(current.observed_at, TZ)}: {_rub(current.total_value, precision=2)}.\n{OPERATIONS_PENDING}"
+        contributions = decimal(get_net_external_contributions(session, account, current.currency, through=current.observed_at))
         other_currencies = get_income_currency_breakdown_for_period(session, account, day.observed_date, day.observed_date)
     payload = build_today_change(day, events)
     if payload is None:

@@ -1,38 +1,13 @@
-import ast
 import unittest
-from copy import deepcopy
-from datetime import date, datetime, time, timedelta, timezone
+from unittest.mock import patch
+from datetime import date, datetime, timezone
 from decimal import Decimal
-from pathlib import Path
 
-from financetracker.domain.cashflows import (
-    add_operation_cashflow_by_currency_day,
-    build_operation_cashflows_for_snapshot_interval,
-    normalize_operation_currency,
-    sum_decimal_values_for_snapshot_interval,
-)
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DATASET_FILE = PROJECT_ROOT / "src" / "financetracker" / "bot" / "dataset.py"
-
-
-def load_build_dataset_export(namespace):
-    module_ast = ast.parse(DATASET_FILE.read_text(encoding="utf-8"), filename=str(DATASET_FILE))
-    node = next(
-        node
-        for node in module_ast.body
-        if isinstance(node, ast.FunctionDef) and node.name == "build_dataset_export"
-    )
-    copied = deepcopy(node)
-    copied.returns = None
-    for arg in (*copied.args.args, *copied.args.kwonlyargs):
-        arg.annotation = None
-    exec(compile(ast.Module(body=[copied], type_ignores=[]), str(DATASET_FILE), "exec"), namespace)
-    return namespace["build_dataset_export"]
+from financetracker.bot import dataset
 
 
 class DatasetSnapshotIntervalTests(unittest.TestCase):
-    def _build_export(self, operation_specs, *, end_value="150"):
+    def _build_export(self, operation_specs, *, end_value="150", at=None):
         first = date(2026, 4, 1)
         second = date(2026, 4, 3)
         daily_rows = [
@@ -58,7 +33,7 @@ class DatasetSnapshotIntervalTests(unittest.TestCase):
             operations.append(
                 {
                     "operation_id": f"synthetic-deposit-{index}",
-                    "date": datetime(2026, 4, 2, 10, tzinfo=timezone.utc),
+                    "date": at or datetime(2026, 4, 2, 10, tzinfo=timezone.utc),
                     "operation_type": "OPERATION_TYPE_INPUT",
                     "cashflow_category": None,
                     "state": "OPERATION_STATE_EXECUTED",
@@ -78,48 +53,28 @@ class DatasetSnapshotIntervalTests(unittest.TestCase):
             )
         latest = {**daily_rows[-1], "currency": "RUB"}
 
-        namespace = {
-            "date": date,
-            "datetime": datetime,
-            "time": time,
-            "timedelta": timedelta,
-            "timezone": timezone,
-            "Decimal": Decimal,
-            "TZ_NAME": "Europe/Moscow",
-            "ACCOUNT_FRIENDLY_NAME": "Test",
-            "IIS_TAX_DEDUCTION_CATEGORY": "iis_tax_deduction",
-            "REPORTING_ACCOUNT_UNAVAILABLE_TEXT": "unavailable",
-            "resolve_reporting_account_id": lambda _session: "acc",
-            "get_dataset_bounds": lambda *_args: {"min_date": first, "max_date": second},
-            "get_latest_snapshot_with_id": lambda *_args: latest,
-            "get_daily_snapshot_rows": lambda *_args: daily_rows,
-            "get_positions_for_snapshot": lambda *_args: [],
-            "get_asset_alias_rows": lambda *_args: [],
-            "build_asset_alias_lookup": lambda _rows: ({}, {}),
-            "get_dataset_operations": lambda *_args, **_kwargs: operations,
-            "get_income_events_for_period": lambda *_args: [],
-            "compute_twr_timeseries": lambda *_args: None,
-            "rebase_twr_to_period": lambda *_args: {},
-            "classify_operation_group": lambda value: "deposit" if value == "OPERATION_TYPE_INPUT" else "other",
-            "is_income_event_backed_tax_operation": lambda _value: False,
-            "build_logical_asset_id": lambda **_kwargs: None,
-            "build_reconciliation_by_asset_type": lambda *_args: ([], Decimal("0"), Decimal("0")),
-            "has_mojibake": lambda _value: False,
-            "normalize_decimal": lambda value: Decimal(str(value or 0)),
-            "to_local_market_date": lambda value: value.date(),
-            "to_iso_datetime": lambda value: value.isoformat() if value is not None else None,
-            "local_reporting_bounds_utc": lambda start, end: (
-                datetime.combine(start, time.min),
-                datetime.combine(end, time.min),
-            ),
-        }
-        namespace["sum_decimal_values_for_snapshot_interval"] = sum_decimal_values_for_snapshot_interval
-        namespace["normalize_operation_currency"] = normalize_operation_currency
-        namespace["add_operation_cashflow_by_currency_day"] = add_operation_cashflow_by_currency_day
-        namespace["build_operation_cashflows_for_snapshot_interval"] = build_operation_cashflows_for_snapshot_interval
-        build_export = load_build_dataset_export(namespace)
+        with patch.multiple(
+            dataset, resolve_reporting_account_id=lambda _: "test",
+            get_dataset_bounds=lambda *_: {"min_date": first, "max_date": second},
+            get_latest_snapshot_with_id=lambda *_: latest,
+            get_daily_snapshot_rows=lambda *_: daily_rows,
+            get_positions_for_snapshot=lambda *_: [],
+            get_asset_alias_rows=lambda *_: [],
+            get_dataset_operations=lambda *args, **kwargs: operations,
+            get_income_events_for_period=lambda *_: [],
+            compute_twr_timeseries=lambda *_: None,
+        ):
+            return dataset.build_dataset_export(object())
 
-        return build_export(object())
+    def test_calendar_and_valuation_flows_use_different_cutoffs(self):
+        for day, hour, expected in [(1, 19, 0), (3, 18, 0), (3, 19, 50)]:
+            with self.subTest(day=day, hour=hour):
+                result, rows, *_ = self._build_export(
+                    [("RUB", "50")], at=datetime(2026, 4, day, hour, tzinfo=timezone.utc),
+                )
+                self.assertEqual(result["summary"]["deposits_total"], 50)
+                self.assertEqual(result["summary"]["period_pnl_abs"], expected)
+                self.assertEqual(rows[-1]["day_pnl"], expected)
 
     def test_gap_day_deposit_is_neutralized_in_daily_and_fallback_pnl(self):
         dataset, exported_daily, *_rest = self._build_export([("RUB", "50")])

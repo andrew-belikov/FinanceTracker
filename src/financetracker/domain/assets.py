@@ -1,6 +1,7 @@
 """Stable identifiers and deterministic calculations for portfolio assets."""
 
 from decimal import Decimal
+from typing import Any
 
 
 SNAPSHOT_TOTAL_FIELDS = {
@@ -18,6 +19,22 @@ def build_logical_asset_id(
 ) -> str | None:
     """Prefer the strongest available identity without fabricating a key."""
     return asset_uid or instrument_uid or figi
+
+
+def pick_alias_row(
+    row: dict[str, Any],
+    alias_by_instrument_uid: dict[str, dict[str, Any]],
+    alias_by_figi: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    instrument_uid = row.get("instrument_uid")
+    figi = row.get("figi")
+    if instrument_uid:
+        alias_row = alias_by_instrument_uid.get(instrument_uid)
+        if alias_row is not None:
+            return alias_row
+    if figi:
+        return alias_by_figi.get(figi)
+    return None
 
 
 def build_asset_alias_lookup(alias_rows: list[dict]) -> tuple[dict[str, dict], dict[str, dict]]:
@@ -44,6 +61,11 @@ def build_reconciliation_by_asset_type(
 
     for row in positions_rows:
         instrument_type = (row.get("instrument_type") or "other").strip().lower()
+        if row.get("currency") and latest_snapshot.get("currency") and (
+            row["currency"].upper() != latest_snapshot["currency"].upper()
+            or row["currency"].upper() == "UNKNOWN"
+        ):
+            continue
         position_value = Decimal(str(row.get("position_value") or 0))
         current_nkd = Decimal(str(row.get("current_nkd") or 0))
         positions_sum_total += position_value

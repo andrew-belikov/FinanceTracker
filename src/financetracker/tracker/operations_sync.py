@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 from sqlalchemy import func
 
-from financetracker.common.time_utils import utc_to_local_date
-from financetracker.database.models import IncomeEvent, Operation, PortfolioPosition, PortfolioSnapshot
-from financetracker.tracker.asset_aliases import upsert_asset_alias
-from financetracker.tracker.income_events import compute_income_net_amount, compute_income_net_yield_pct
-from financetracker.tracker.payloads import json_value as get_json_value, money_to_float, quotation_to_float
+from financetracker.database.models import Operation
+from financetracker.domain.operations import (
+    COMMISSION_TYPES, DEPOSIT_TYPES, EXECUTED_OPERATION_STATE, INCOME_OPERATION_TYPE_MAP,
+    INCOME_TAX_TYPES, WITHDRAWAL_TYPES,
+)
+from financetracker.tracker.asset_aliases import upsert_operation_aliases
+from financetracker.tracker.income_reconciliation import (
+    IncomeChanges, IncomeKey, _reconcile_income_events,
+    get_latest_cost_basis as get_latest_cost_basis, income_component,
+)
+from financetracker.tracker.payloads import (
+    json_value as get_json_value, money_to_float, quotation_to_float, required_quotation,
+)
+
+
+PAYMENT_REQUIRED = (
+    DEPOSIT_TYPES | WITHDRAWAL_TYPES | INCOME_TAX_TYPES | COMMISSION_TYPES | INCOME_OPERATION_TYPE_MAP.keys()
+)
+RECONCILIATION_LOOKBACK = timedelta(days=30)
+INCREMENTAL_OVERLAP = timedelta(days=1)
 
 
 def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
@@ -41,20 +57,17 @@ def guess_deposit_source(description: Optional[str]) -> Optional[str]:
     return None
 
 
-def _upsert_operation(db, acc_id: str, op: dict) -> tuple[Optional[Operation], bool]:
-    op_id = get_json_value(op, "id")
-    if not op_id:
-        return None, False
+def _upsert_operation(db, acc_id: str, op: dict) -> tuple[Operation, bool]:
+    """Compatibility entry point for a single broker operation."""
+    _validate_page([op])
+    existing = db.query(Operation).filter_by(account_id=acc_id, operation_id=op["id"]).one_or_none()
+    operation = _apply_operation(db, acc_id, op, existing)
+    upsert_operation_aliases(db, [operation])
+    return operation, existing is None
 
-    existing = (
-        db.query(Operation)
-        .filter(
-            Operation.account_id == acc_id,
-            Operation.operation_id == op_id,
-        )
-        .one_or_none()
-    )
 
+def _apply_operation(db, acc_id, op, existing):
+    op_id = op["id"]
     op_type = (
         get_json_value(op, "type")
         or get_json_value(op, "operation_type")
@@ -62,7 +75,7 @@ def _upsert_operation(db, acc_id: str, op: dict) -> tuple[Optional[Operation], b
         or "OPERATION_TYPE_UNSPECIFIED"
     )
     payment = get_json_value(op, "payment")
-    parsed_payment_value = money_to_float(payment)
+    parsed_payment_value = required_quotation(payment) if payment else None
     payment_value = (
         parsed_payment_value
         if parsed_payment_value is not None
@@ -76,8 +89,6 @@ def _upsert_operation(db, acc_id: str, op: dict) -> tuple[Optional[Operation], b
     )
 
     op_dt_raw = _parse_iso_dt(get_json_value(op, "date"))
-    if op_dt_raw is None:
-        raise ValueError("Operation timestamp is missing or malformed")
     if op_dt_raw.tzinfo is None:
         op_dt = op_dt_raw.replace(tzinfo=timezone.utc)
     else:
@@ -121,23 +132,42 @@ def _upsert_operation(db, acc_id: str, op: dict) -> tuple[Optional[Operation], b
         "source": guess_deposit_source(get_json_value(op, "description")),
     }
 
-    upsert_asset_alias(
-        db,
-        asset_uid=values["asset_uid"],
-        instrument_uid=values["instrument_uid"],
-        figi=values["figi"],
-        name=values["name"],
-        seen_at=values["date"],
-    )
-
     if existing is None:
         operation = Operation(**values)
         db.add(operation)
-        return operation, True
+        return operation
 
     for field, value in values.items():
         setattr(existing, field, value)
-    return existing, False
+    return existing
+
+
+def _validate_page(operations: list[dict], logger=None) -> None:
+    rejected = Counter()
+    for op in operations:
+        if not isinstance(op, dict):
+            rejected["malformed_row"] += 1
+        elif not isinstance(op.get("id"), str) or not op["id"].strip():
+            rejected["missing_id"] += 1
+        elif _parse_iso_dt(op.get("date")) is None:
+            rejected["invalid_timestamp"] += 1
+        elif not isinstance(op.get("state"), str) or not op["state"]:
+            rejected["missing_state"] += 1
+        elif op["state"] == EXECUTED_OPERATION_STATE:
+            operation_type = op.get("type") or get_json_value(op, "operation_type")
+            if not operation_type:
+                rejected["missing_type"] += 1
+            elif op.get("payment") or operation_type in PAYMENT_REQUIRED:
+                try:
+                    required_quotation(op.get("payment"))
+                except ValueError:
+                    rejected["invalid_payment"] += 1
+    if rejected:
+        if logger is not None:
+            for reason, count in rejected.items():
+                logger.error("operations_page_rejected", "Invalid broker operations.",
+                             {"error_type": reason, "warnings_count": count})
+        raise ValueError("Malformed broker operations: " + ", ".join(sorted(rejected)))
 
 
 def _sync_operations(
@@ -148,212 +178,55 @@ def _sync_operations(
     operation_pages: Callable,
     local_tz,
     logger,
-    affected_income_keys: Optional[set[tuple[str, date, str, str]]] = None,
+    affected_income_keys: set[IncomeKey] | None = None,
+    notify_from: datetime | None = None,
 ) -> dict:
-    """Синхронизирует операции счёта через GetOperationsByCursor и upsert в БД."""
-    count_new = 0
-    count_updated = 0
-    loaded_total = 0
-
+    changes = IncomeChanges(affected_income_keys if affected_income_keys is not None else set())
+    count_new = count_updated = loaded_total = 0
     for operations in operation_pages(account_id, from_date):
+        if not operations:
+            continue
+        _validate_page(operations, logger)
         loaded_total += len(operations)
-
+        by_id = {
+            row.operation_id: row
+            for row in db.query(Operation).filter(
+                Operation.account_id == account_id,
+                Operation.operation_id.in_({op["id"] for op in operations}),
+            )
+        }
         for op in operations:
-            operation, created = _upsert_operation(db, account_id, op)
-            if operation is None:
-                continue
-            if created:
+            existing = by_id.get(op["id"])
+            before = income_component(existing, local_tz)
+            previous_state = existing.state if existing is not None else None
+            operation = _apply_operation(db, account_id, op, existing)
+            if existing is None:
                 count_new += 1
+                by_id[op["id"]] = operation
             else:
                 count_updated += 1
-            if (
-                affected_income_keys is not None
-                and operation.figi
-                and operation.operation_type in INCOME_OPERATION_TYPE_MAP
-                and operation.state in {
-                    EXECUTED_OPERATION_STATE,
-                    CANCELED_OPERATION_STATE,
-                }
-            ):
-                event_type, _ = INCOME_OPERATION_TYPE_MAP[operation.operation_type]
-                affected_income_keys.add(
-                    (
-                        operation.figi,
-                        utc_to_local_date(operation.date, local_tz),
-                        event_type,
-                        (operation.currency or "UNKNOWN").upper(),
-                    )
-                )
+            changes.record(operation, before, previous_state, local_tz)
+        upsert_operation_aliases(db, by_id.values())
 
         logger.info(
             "operations_page_persisted",
             "Persisted operations page in the current transaction.",
             {
-                "account_id": account_id,
                 "page_items_count": len(operations),
                 "loaded_total": loaded_total,
             },
         )
 
-    return {"loaded": loaded_total, "new": count_new, "updated": count_updated}
-
-
-INCOME_OPERATION_TYPE_MAP = {
-    "OPERATION_TYPE_COUPON": ("coupon", "gross"),
-    # COUPON_TAX сохраняется для совместимости с уже загруженными данными.
-    "OPERATION_TYPE_COUPON_TAX": ("coupon", "tax"),
-    "OPERATION_TYPE_BOND_TAX": ("coupon", "tax"),
-    "OPERATION_TYPE_BOND_TAX_PROGRESSIVE": ("coupon", "tax"),
-    "OPERATION_TYPE_DIVIDEND": ("dividend", "gross"),
-    "OPERATION_TYPE_DIVIDEND_TAX": ("dividend", "tax"),
-    "OPERATION_TYPE_DIVIDEND_TAX_PROGRESSIVE": ("dividend", "tax"),
-}
-EXECUTED_OPERATION_STATE = "OPERATION_STATE_EXECUTED"
-CANCELED_OPERATION_STATE = "OPERATION_STATE_CANCELED"
-
-
-def _reconcile_income_events(
-    db,
-    account_id: str,
-    affected_keys: set[tuple[str, date, str, str]],
-    *,
-    local_tz,
-    get_cost_basis: Callable = None,
-) -> dict:
-    """
-    Пересчитывает затронутые доходные события по полной локальной истории.
-
-    Полная история ключа нужна для поздних налогов: узкое
-    API-окно может содержать налог, но не исходную выплату.
-    """
-    get_cost_basis = get_cost_basis or get_latest_cost_basis
-    if not affected_keys:
-        return {"income_created": 0, "income_updated": 0, "income_deactivated": 0}
-
-    income_by_key: dict[tuple[str, date, str, str], dict[str, float]] = {}
-
-    rows = (
-        db.query(Operation)
-        .filter(
-            Operation.account_id == account_id,
-            Operation.state == EXECUTED_OPERATION_STATE,
-            Operation.operation_type.in_(tuple(INCOME_OPERATION_TYPE_MAP)),
-        )
-        .all()
-    )
-    for row in rows:
-        if not row.figi:
-            continue
-        event_type, amount_kind = INCOME_OPERATION_TYPE_MAP[row.operation_type]
-        currency = (row.currency or "UNKNOWN").upper()
-        key = (
-            row.figi,
-            utc_to_local_date(row.date, local_tz),
-            event_type,
-            currency,
-        )
-        if key not in affected_keys:
-            continue
-        if key not in income_by_key:
-            income_by_key[key] = {"gross": 0.0, "tax": 0.0}
-        income_by_key[key][amount_kind] += float(row.amount or 0)
-
-    existing_events = (
-        db.query(IncomeEvent)
-        .filter(IncomeEvent.account_id == account_id)
-        .all()
-    )
-    existing_by_key = {
-        (row.figi, row.event_date, row.event_type, row.currency): row
-        for row in existing_events
-        if (row.figi, row.event_date, row.event_type, row.currency) in affected_keys
-    }
-
-    cost_basis_by_event: dict[tuple[str, date], Optional[float]] = {}
-    created = 0
-    updated = 0
-    deactivated = 0
-
-    for (figi, event_date, event_type, currency), amounts in income_by_key.items():
-        gross_sum = amounts["gross"]
-        tax_sum = amounts["tax"]
-        net_amount = compute_income_net_amount(gross_sum, tax_sum)
-        key = (figi, event_date, event_type, currency)
-        existing = existing_by_key.get(key)
-        if net_amount <= 0:
-            if existing is not None:
-                db.delete(existing)
-                deactivated += 1
-            continue
-
-        expected_amounts = {
-            "gross_amount": round(gross_sum, 2),
-            "tax_amount": round(tax_sum, 2),
-            "net_amount": round(net_amount, 2),
-        }
-        if existing is None:
-            cost_key = (figi, event_date)
-            if cost_key not in cost_basis_by_event:
-                cost_basis_by_event[cost_key] = get_cost_basis(
-                    db,
-                    account_id,
-                    figi,
-                    as_of_date=event_date,
-                )
-            net_yield_pct = compute_income_net_yield_pct(
-                net_amount,
-                cost_basis_by_event[cost_key],
-            )
-            db.add(
-                IncomeEvent(
-                    account_id=account_id,
-                    figi=figi,
-                    event_date=event_date,
-                    event_type=event_type,
-                    currency=currency,
-                    notified=False,
-                    net_yield_pct=round(net_yield_pct, 4),
-                    **expected_amounts,
-                )
-            )
-            created += 1
-            continue
-
-        amounts_changed = any(
-            round(float(getattr(existing, field)), 2) != value
-            for field, value in expected_amounts.items()
-        )
-        if amounts_changed:
-            cost_key = (figi, event_date)
-            if cost_key not in cost_basis_by_event:
-                cost_basis_by_event[cost_key] = get_cost_basis(
-                    db,
-                    account_id,
-                    figi,
-                    as_of_date=event_date,
-                )
-            net_yield_pct = compute_income_net_yield_pct(
-                net_amount,
-                cost_basis_by_event[cost_key],
-            )
-            for field, value in expected_amounts.items():
-                setattr(existing, field, value)
-            existing.net_yield_pct = round(net_yield_pct, 4)
-            # Уже отправленное уведомление не повторяем; отчёты и dataset
-            # сразу увидят исправленные суммы после commit.
-            updated += 1
-
-    for key in affected_keys - set(income_by_key):
-        existing = existing_by_key.get(key)
-        if existing is not None:
-            db.delete(existing)
-            deactivated += 1
-
-    return {
-        "income_created": created,
-        "income_updated": updated,
-        "income_deactivated": deactivated,
-    }
+    stats = {"loaded": loaded_total, "new": count_new, "updated": count_updated}
+    if affected_income_keys is None:
+        stats.update(_reconcile_income_events(
+            db, account_id, changes.affected,
+            changes=changes, notify_from=notify_from, local_tz=local_tz,
+        ))
+    elif changes.affected:
+        # Legacy two-step callers keep the same set through reconciliation.
+        db.info[("income_changes", account_id)] = db.get_transaction(), changes
+    return stats
 
 
 def sync_operations_for_account(
@@ -364,6 +237,8 @@ def sync_operations_for_account(
     dt_to_iso_z: Callable[[datetime], str],
     local_tz,
     logger,
+    reconcile: bool = False,
+    through: datetime | None = None,
 ):
     """Тянем операции и сохраняем в operations (идемпотентно по operation_id)."""
     acc_id = str(acc_data.get("id"))
@@ -376,8 +251,19 @@ def sync_operations_for_account(
     )
 
     from_iso = opened_iso
+    notify_from = through - INCREMENTAL_OVERLAP if through else None
     if last_dt is not None:
-        from_iso = dt_to_iso_z(last_dt - timedelta(days=1))
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=timezone.utc)
+        normal_start = last_dt - INCREMENTAL_OVERLAP
+        start = normal_start
+        if reconcile:
+            start = min(start, (through or last_dt) - RECONCILIATION_LOOKBACK)
+        opened = _parse_iso_dt(opened_iso)
+        if opened is not None:
+            start = max(start, opened if opened.tzinfo else opened.replace(tzinfo=timezone.utc))
+        from_iso = dt_to_iso_z(start)
+        notify_from = min(normal_start, notify_from) if notify_from else normal_start
 
     # После расширения схемы OperationItem может потребоваться дозаполнение
     # новых колонок у исторических строк. Если видим пустые новые поля,
@@ -399,7 +285,6 @@ def sync_operations_for_account(
             {"account_id": acc_id, "from": from_iso},
         )
 
-    affected_income_keys: set[tuple[str, date, str, str]] = set()
     stats = _sync_operations(
         db,
         acc_id,
@@ -407,15 +292,7 @@ def sync_operations_for_account(
         operation_pages=operation_pages,
         local_tz=local_tz,
         logger=logger,
-        affected_income_keys=affected_income_keys,
-    )
-    stats.update(
-        _reconcile_income_events(
-            db,
-            acc_id,
-            affected_income_keys,
-            local_tz=local_tz,
-        )
+        notify_from=notify_from,
     )
 
     logger.info(
@@ -423,32 +300,3 @@ def sync_operations_for_account(
         "Operations sync completed.",
         {"account_id": acc_id, **stats},
     )
-
-def get_latest_cost_basis(
-    db,
-    account_id: str,
-    figi: str,
-    *,
-    as_of_date: Optional[date] = None,
-) -> Optional[float]:
-    query = (
-        db.query(PortfolioPosition.position_value, PortfolioPosition.expected_yield)
-        .join(PortfolioSnapshot, PortfolioSnapshot.id == PortfolioPosition.snapshot_id)
-        .filter(
-            PortfolioSnapshot.account_id == account_id,
-            PortfolioPosition.figi == figi,
-        )
-    )
-    if as_of_date is not None:
-        query = query.filter(PortfolioSnapshot.snapshot_date <= as_of_date)
-    row = (
-        query
-        .order_by(PortfolioSnapshot.snapshot_date.desc(), PortfolioSnapshot.snapshot_at.desc())
-        .first()
-    )
-    if not row:
-        return None
-    position_value, expected_yield = row
-    if position_value is None or expected_yield is None:
-        return None
-    return float(position_value) - float(expected_yield)

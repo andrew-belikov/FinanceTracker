@@ -9,7 +9,7 @@
 
 | Контракт | Версия | Статус | Владелец | Машиночитаемая спецификация |
 |---|---:|---|---|---|
-| [Схема PostgreSQL](database-schema.md) | `schema_manifest.v3` | active | `financetracker.database` | `src/financetracker/database/schema_manifest.py` |
+| [Схема PostgreSQL](database-schema.md) | `schema_manifest.v4` | active | `financetracker.database` | `src/financetracker/database/schema_manifest.py` |
 | [Reporter HTTP API](reporter-http-api.md) | `monthly_report_service.v1` | active, internal | `financetracker.reporting` | [OpenAPI 3.1](reporter.openapi.json) |
 | [Monthly report payload](monthly-report-payload.md) | `monthly_report_payload.v1` | active, internal | `financetracker.reporting` | [JSON Schema](monthly-report-payload.schema.json) |
 | [Конфигурация runtime](configuration.md) | `runtime_configuration.v1` | active | владельцы сервисов | `.env.example`, `compose*.yml`, `src/financetracker/**/runtime.py` |

@@ -15,20 +15,20 @@ from financetracker.bot.queries import (
     get_first_snapshot_in_period,
     get_last_snapshot_before_date,
     get_monthly_deposits,
-    get_monthly_net_external_flows,
     get_iis_tax_deductions_by_date,
     get_monthly_iis_tax_deductions,
     get_monthly_portfolio_values,
     get_portfolio_timeseries,
-    get_net_external_flow_for_period,
 )
+from financetracker.bot.financials_repository import get_external_cashflows_raw
+from financetracker.domain.performance import monthly_valuation_deltas
 from financetracker.bot.reporting_account import resolve_reporting_account_id
 from financetracker.bot.runtime import (
     ACCOUNT_FRIENDLY_NAME,
     REPORTING_ACCOUNT_UNAVAILABLE_TEXT,
     SHORT_MONTHS_RU,
     TZ,
-    db_session,
+    read_report_session as db_session,
     fmt_compact_pct,
     fmt_compact_rub,
     fmt_rub,
@@ -462,11 +462,12 @@ def build_history_chart(path: str) -> str | None:
         deps = get_deposits_by_date(session, account_id)
         deductions = get_iis_tax_deductions_by_date(session, account_id)
 
-    if len(ts) < 2:
+    ts_sorted = sorted(
+        (row for row in ts if row.get("total_value") is not None),
+        key=lambda row: row["snapshot_date"],
+    )
+    if len(ts_sorted) < 2:
         return None
-
-    # Сортируем исходные данные (на всякий случай)
-    ts_sorted = sorted(ts, key=lambda x: x["snapshot_date"])
     deps_sorted = sorted(deps, key=lambda x: x["d"])
     deductions_sorted = sorted(deductions, key=lambda x: x["d"])
 
@@ -514,6 +515,8 @@ def build_history_chart(path: str) -> str | None:
     fig, ax = plt.subplots(figsize=(10.5, 4.8))
     deductions_total = sum(amount for _, amount in deduction_events)
     subtitle = "Пополнения — собственные взносы."
+    if len(ts_sorted) < len(ts):
+        subtitle += f" Пропущены неполные оценки. Последняя оценка {end_date:%d.%m.%Y}."
     if deductions_total > 0:
         subtitle += f" Вычеты ИИС за период: {fmt_compact_rub(deductions_total)}."
     set_chart_header(
@@ -655,17 +658,17 @@ def build_year_chart(path: str, year: int, end_date_exclusive: date) -> str | No
         if account_id is None:
             raise ValueError(REPORTING_ACCOUNT_UNAVAILABLE_TEXT)
 
-        portfolio_rows = get_monthly_portfolio_values(session, account_id, period_start_dt, period_end_dt_exclusive, is_ytd)
+        portfolio_rows = get_monthly_portfolio_values(session, account_id, year_start, end_date_exclusive, is_ytd)
         deposits_rows = get_monthly_deposits(session, account_id, period_start_dt, period_end_dt_exclusive)
         deductions_rows = get_monthly_iis_tax_deductions(
             session, account_id, period_start_dt, period_end_dt_exclusive
         )
 
-    if not portfolio_rows:
+    if not portfolio_rows or any(row["total_value"] is None for row in portfolio_rows):
         return None
 
     portfolio_by_month = {
-        row["month_start"]: float(row["total_value"] or 0)
+        row["month_start"]: float(row["total_value"])
         for row in portfolio_rows
     }
     deposits_by_month = {
@@ -803,10 +806,6 @@ def build_year_chart(path: str, year: int, end_date_exclusive: date) -> str | No
 
 def build_year_monthly_delta_chart(path: str, year: int, end_date_exclusive: date) -> str | None:
     year_start = date(year, 1, 1)
-    period_start_dt, period_end_dt_exclusive = local_reporting_bounds_utc(
-        year_start,
-        end_date_exclusive,
-    )
     is_ytd = end_date_exclusive.year == year and end_date_exclusive <= (datetime.now(TZ).date() + timedelta(days=1))
 
     with db_session() as session:
@@ -814,67 +813,19 @@ def build_year_monthly_delta_chart(path: str, year: int, end_date_exclusive: dat
         if account_id is None:
             raise ValueError(REPORTING_ACCOUNT_UNAVAILABLE_TEXT)
 
-        portfolio_rows = get_monthly_portfolio_values(session, account_id, period_start_dt, period_end_dt_exclusive, is_ytd)
-        external_flow_rows = get_monthly_net_external_flows(
-            session,
-            account_id,
-            period_start_dt,
-            period_end_dt_exclusive,
-        )
-
-        if not portfolio_rows:
+        portfolio_rows = get_monthly_portfolio_values(session, account_id, year_start, end_date_exclusive, is_ytd)
+        if not portfolio_rows or any(row["total_value"] is None for row in portfolio_rows):
             return None
-
-        external_flow_by_month = {
-            row["month_start"]: float(row["amount"] or 0)
-            for row in external_flow_rows
-        }
-
-        months = [row["month_start"] for row in portfolio_rows]
-        values = [float(row["total_value"] or 0) for row in portfolio_rows]
-
-        delta_points: list[tuple[date, float]] = []
-        first_month_start = months[0]
-        first_month_end_exclusive = (
-            date(first_month_start.year + 1, 1, 1)
-            if first_month_start.month == 12
-            else date(first_month_start.year, first_month_start.month + 1, 1)
+        opening = get_last_snapshot_before_date(session, account_id, year_start)
+        if opening is None:
+            opening = get_first_snapshot_in_period(session, account_id, year_start, end_date_exclusive)
+        if not opening or opening["total_value"] is None or opening["currency"] != "RUB":
+            return None
+        operations = get_external_cashflows_raw(
+            session, account_id, currency="RUB", after=opening["snapshot_at"],
+            through=portfolio_rows[-1]["snapshot_at"],
         )
-
-        first_snapshot = get_first_snapshot_in_period(session, account_id, first_month_start, first_month_end_exclusive)
-        first_month_base = float(first_snapshot["total_value"] or 0) if first_snapshot is not None else values[0]
-        first_period_start = first_snapshot["snapshot_date"] if first_snapshot is not None else first_month_start
-        has_pre_period_baseline = False
-
-        if first_month_start.month == 1:
-            prev_snapshot = get_last_snapshot_before_date(session, account_id, first_month_start)
-            if prev_snapshot is not None:
-                first_month_base = float(prev_snapshot["total_value"] or 0)
-                first_period_start = first_month_start
-                has_pre_period_baseline = True
-
-        if has_pre_period_baseline:
-            first_month_external_flow = external_flow_by_month.get(first_month_start, 0.0)
-        else:
-            first_flow_start, first_flow_end_exclusive = local_reporting_bounds_utc(
-                first_period_start + timedelta(days=1),
-                first_month_end_exclusive,
-            )
-            first_month_external_flow = get_net_external_flow_for_period(
-                session,
-                account_id,
-                first_flow_start,
-                first_flow_end_exclusive,
-            )
-
-        first_month_delta = values[0] - first_month_base - first_month_external_flow
-        delta_points.append((months[0], first_month_delta))
-
-        for idx in range(1, len(months)):
-            month_start = months[idx]
-            month_external_flow = external_flow_by_month.get(month_start, 0.0)
-            month_delta = values[idx] - values[idx - 1] - month_external_flow
-            delta_points.append((month_start, month_delta))
+        delta_points = monthly_valuation_deltas(opening, portfolio_rows, operations)
 
     if not delta_points:
         return None

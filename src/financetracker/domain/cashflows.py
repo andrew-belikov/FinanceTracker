@@ -1,6 +1,7 @@
 """Pure cashflow aggregation used by datasets and monthly reporting."""
 
-from datetime import date
+from collections.abc import Mapping
+from datetime import date, timedelta
 from decimal import Decimal
 
 
@@ -8,6 +9,31 @@ def _decimal(value: object) -> Decimal:
     if value is None:
         return Decimal("0")
     return Decimal(str(value))
+
+
+def operation_cashflow(row: Mapping, group: str, amount: Decimal) -> tuple[str | None, Decimal]:
+    """Classify a signed operation once for both calendar-based consumers."""
+    from financetracker.domain.operations import IIS_TAX_DEDUCTION_CATEGORY, is_income_event_backed_tax_operation
+
+    if group == "deposit":
+        deduction = row.get("cashflow_category") == IIS_TAX_DEDUCTION_CATEGORY
+        return ("iis_tax_deduction_income" if deduction else "deposits"), abs(amount)
+    if group == "withdrawal":
+        return "withdrawals", abs(amount)
+    if group == "commission":
+        return "commissions", abs(amount)
+    if group == "income_tax" and amount and not is_income_event_backed_tax_operation(row.get("operation_type")):
+        return ("operation_taxes" if amount < 0 else "operation_tax_refunds"), abs(amount)
+    return None, Decimal(0)
+
+
+def income_tax_components(row: Mapping) -> tuple[Decimal, Decimal]:
+    """Preserve both signs on one day, with a fallback for older signed totals."""
+    tax = _decimal(row.get("tax_amount"))
+    return (
+        _decimal(row.get("withheld_amount", max(-tax, Decimal(0)))),
+        _decimal(row.get("refund_amount", max(tax, Decimal(0)))),
+    )
 
 
 def sum_decimal_values_for_snapshot_interval(
@@ -18,6 +44,12 @@ def sum_decimal_values_for_snapshot_interval(
     """Aggregate values over ``(previous_snapshot_date, current_snapshot_date]``."""
     if previous_snapshot_date is None:
         return _decimal(values_by_day.get(current_snapshot_date))
+    days = (current_snapshot_date - previous_snapshot_date).days
+    if days < len(values_by_day):
+        return sum(
+            (_decimal(values_by_day.get(current_snapshot_date - timedelta(days=i))) for i in range(days)),
+            Decimal(0),
+        )
     return sum(
         (
             _decimal(value)

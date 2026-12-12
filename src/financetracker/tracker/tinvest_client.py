@@ -350,7 +350,7 @@ def api_get_bond_coupons(
             "to": to_iso,
         },
     )
-    events = data.get("events") or []
+    events = data.get("events")
     if not isinstance(events, list):
         raise RuntimeError("GetBondCoupons returned invalid events")
     return events
@@ -369,7 +369,7 @@ def api_get_dividends(
             "to": to_iso,
         },
     )
-    dividends = data.get("dividends") or []
+    dividends = data.get("dividends")
     if not isinstance(dividends, list):
         raise RuntimeError("GetDividends returned invalid dividends")
     return dividends
@@ -407,9 +407,7 @@ def _iter_operation_pages(
             "tinkoff.public.invest.api.contract.v1.OperationsService/GetOperationsByCursor",
             payload,
         )
-        operations = data.get("items")
-        if operations is None:
-            operations = data.get("operations", [])
+        operations = data.get("items", data.get("operations")) if isinstance(data, dict) else None
         if not isinstance(operations, list):
             raise OperationsPaginationError("T-Invest API returned malformed operations items")
 

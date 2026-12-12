@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from financetracker.domain.performance import (
+    valuation_bounds,
     compute_period_delta_excluding_external_flow,
 )
 from financetracker.bot.financials_repository import get_net_external_flow_for_period
@@ -19,7 +20,7 @@ from financetracker.bot.runtime import (
     PLAN_ANNUAL_CONTRIB_RUB,
     REPORTING_ACCOUNT_UNAVAILABLE_TEXT,
     TZ,
-    db_session,
+    read_report_session as db_session,
     fmt_decimal_rub,
     fmt_pct,
     fmt_rub,
@@ -63,14 +64,13 @@ def _format_asset_lines(rows: list[dict], total: Decimal, title: str, top_n: int
     return lines
 
 
-def build_year_summary(year: int | None) -> tuple[str, str, str | None]:
-    period_start_dt, period_end_dt_exclusive, label, _ = get_year_period(year)
-    period_year = datetime.now(TZ).year if year is None else int(year)
-    period_start = date(period_year, 1, 1)
-    period_end_inclusive = (
-        datetime.now(TZ).date() if year is None else date(period_year, 12, 31)
-    )
-    period_end_exclusive_date = period_end_inclusive + timedelta(days=1)
+def build_year_summary(
+    year: int | None, *, period: tuple[datetime, datetime, str, bool] | None = None,
+) -> tuple[str, str, str | None]:
+    period_start_dt, period_end_dt_exclusive, label, _ = period or get_year_period(year)
+    period_start = period_start_dt.astimezone(TZ).date()
+    period_end_exclusive_date = period_end_dt_exclusive.astimezone(TZ).date()
+    period_end_inclusive = period_end_exclusive_date - timedelta(days=1)
 
     with db_session() as session:
         account_id = resolve_reporting_account_id(session)
@@ -83,18 +83,20 @@ def build_year_summary(year: int | None) -> tuple[str, str, str | None]:
             period_start_dt,
             period_end_dt_exclusive,
         )
-        net_external_flow = get_net_external_flow_for_period(
-            session,
-            account_id,
-            period_start_dt,
-            period_end_dt_exclusive,
-        )
         start_snap, end_snap = get_period_snapshots(
             session,
             account_id,
             period_start,
             period_end_exclusive_date,
         )
+        if any(snap and snap.get("currency") != "RUB" for snap in (start_snap, end_snap)):
+            raise ValueError("Для годового отчёта нужны сопоставимые рублёвые оценки.")
+        net_external_flow = 0.0
+        if start_snap and end_snap:
+            net_external_flow = get_net_external_flow_for_period(
+                session, account_id, *valuation_bounds(start_snap["snapshot_at"], end_snap["snapshot_at"]),
+                currency="RUB",
+            )
         diff_lines, diff_error = compute_positions_diff_grouped(session, account_id, period_start_dt, period_end_dt_exclusive)
         realized_by_asset, realized_total = compute_realized_by_asset(
             session,
@@ -114,25 +116,21 @@ def build_year_summary(year: int | None) -> tuple[str, str, str | None]:
     income_total_net = year_financials["income_net"]
     iis_tax_deduction_income = year_financials["iis_tax_deduction_income"]
 
-    current_value = float(end_snap["total_value"]) if end_snap else 0.0
-    delta_abs = None
-    delta_pct = None
-    if start_snap and end_snap:
-        start_val = float(start_snap["total_value"])
-        end_val = float(end_snap["total_value"])
-        delta_abs, delta_pct = compute_period_delta_excluding_external_flow(
-            start_val,
-            end_val,
-            net_external_flow,
-        )
+    current_value = end_snap.get("total_value") if end_snap else None
+    start_value = start_snap.get("total_value") if start_snap else None
+    delta_abs, delta_pct = compute_period_delta_excluding_external_flow(
+        float(start_value) if start_value is not None else None,
+        float(current_value) if current_value is not None else None,
+        net_external_flow,
+    )
 
     plan = PLAN_ANNUAL_CONTRIB_RUB
     plan_pct = dep_year / plan * 100.0 if plan > 0 else 0.0
 
-    if start_snap and end_snap:
+    if delta_abs is not None:
         delta_line = f"Изменение стоимости: {fmt_rub(delta_abs)} ({fmt_pct(delta_pct, precision=2) if delta_pct is not None else '—'})"
     else:
-        delta_line = "Изменение стоимости: нет данных (нет снапшота в начале периода)"
+        delta_line = "Изменение стоимости: нет данных для сравнения оценок"
 
     summary_lines = [
         f"📅 *Команда /year {period_start.year}*",

@@ -8,13 +8,14 @@ from sqlalchemy import text
 from sqlalchemy.sql.elements import TextClause
 
 
+# Schema validation requires NOT NULL plus UNIQUE (account_id, operation_id).
+# Keep the stable relation name for composed statements and allow predicate pushdown.
 OPERATIONS_DEDUP_CTE = """
 WITH operations_dedup AS (
-    SELECT DISTINCT ON (account_id, COALESCE(operation_id, id::text))
-        id, account_id, operation_id, date, amount, currency, operation_type,
-        cashflow_category, state, figi, name, commission, yield
+    SELECT id, account_id, operation_id, date, amount, currency, operation_type,
+           cashflow_category, state, figi, name, commission, yield,
+           quantity_done, quantity, price, accrued_int, instrument_type
     FROM operations
-    ORDER BY account_id, COALESCE(operation_id, id::text), id DESC
 )
 """
 

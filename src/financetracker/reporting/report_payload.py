@@ -6,11 +6,12 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import text
+
 from financetracker.common.logging_setup import get_logger
 from financetracker.domain.cashflows import (
     build_operation_cashflows_for_snapshot_interval,
     normalize_operation_currency,
-    rebase_twr_to_period,
 )
 from financetracker.domain.assets import (
     build_asset_alias_lookup,
@@ -19,6 +20,7 @@ from financetracker.reporting.debug_artifacts import save_debug_text
 from financetracker.reporting.payload_identity import (
     build_asset_identity as _build_asset_identity,  # noqa: F401
     build_position_flow_groups,
+    comparable_positions,
     normalize_positions as _normalize_positions,
     pick_alias_row as _pick_alias_row,  # noqa: F401
 )
@@ -40,6 +42,9 @@ from financetracker.reporting.payload_timeseries import (
     compute_period_pnl as _compute_period_pnl,  # noqa: F401
     find_best_and_worst_day as _find_best_and_worst_day,  # noqa: F401
     build_instrument_eod_timeseries,
+    period_twr,
+    validate_monthly_snapshots,
+    valuation_series,
     build_instrument_movers,
     resolve_start_metrics as _resolve_start_metrics,
 )
@@ -48,12 +53,14 @@ from financetracker.reporting.payload_summary import (
     build_reconciliation_rows as _build_reconciliation_rows,
     build_summary_metrics as _build_summary_metrics,
 )
+from financetracker.reporting.report_period import resolve_monthly_report_period, resolve_request_period
 from financetracker.reporting.repository import (
     compute_realized_by_asset,
     compute_income_by_asset_net,
     compute_twr_timeseries,
     get_asset_alias_rows,
     get_dataset_operations,
+    get_external_cashflows_raw,
     get_income_currency_breakdown_for_period,
     get_income_events_for_period,
     get_income_for_period,
@@ -75,7 +82,6 @@ from financetracker.reporting.runtime import (
     MONTHS_RU,
     PLAN_ANNUAL_CONTRIB_RUB,
     REPORTING_ACCOUNT_UNAVAILABLE_TEXT,
-    TZ,
     TZ_NAME,
     db_session,
     decimal_to_str,
@@ -87,24 +93,6 @@ MONTHLY_REPORT_PAYLOAD_SCHEMA_VERSION = "monthly_report_payload.v1"
 REPORT_DEBUG_SAVE_PAYLOAD = os.getenv("REPORT_DEBUG_SAVE_PAYLOAD", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 logger = get_logger(__name__)
-
-
-def resolve_monthly_report_period(
-    *,
-    year: int | None = None,
-    month: int | None = None,
-    now: datetime | None = None,
-) -> tuple[int, int]:
-    current = now.astimezone(TZ) if now is not None else datetime.now(TZ)
-    resolved_year = year if year is not None else current.year
-    resolved_month = month if month is not None else current.month
-
-    if resolved_year < 1900 or resolved_year > 2100:
-        raise ValueError("Поле year должно быть в диапазоне 1900..2100.")
-    if resolved_month < 1 or resolved_month > 12:
-        raise ValueError("Поле month должно быть в диапазоне 1..12.")
-
-    return resolved_year, resolved_month
 
 
 def _get_month_bounds(year: int, month: int) -> dict[str, Any]:
@@ -125,18 +113,6 @@ def _get_month_bounds(year: int, month: int) -> dict[str, Any]:
         "period_end_dt": period_end_exclusive_dt - timedelta(microseconds=1),
         "period_end_exclusive_dt": period_end_exclusive_dt,
     }
-
-
-def _resolve_currency(snapshot_rows: list[dict[str, Any]], positions_rows: list[dict[str, Any]]) -> str:
-    for row in reversed(snapshot_rows):
-        currency = (row.get("currency") or "").strip()
-        if currency:
-            return currency
-    for row in positions_rows:
-        currency = (row.get("currency") or "").strip()
-        if currency:
-            return currency
-    return "UNKNOWN"
 
 
 def _serialize_report_value(value: Any) -> Any:
@@ -172,6 +148,9 @@ def build_monthly_report_payload(
     month: int,
     account_id: str | None = None,
 ) -> dict[str, Any]:
+    year, month = resolve_request_period({"year": year, "month": month})
+    # This builder owns the first statement of a fresh reporting transaction.
+    session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
     bounds = _get_month_bounds(year, month)
     report_account_id = account_id or resolve_reporting_account_id(session)
     if report_account_id is None:
@@ -196,6 +175,8 @@ def build_monthly_report_payload(
     if not daily_snapshot_rows or end_snapshot is None:
         raise ValueError(f"Пока нет снапшотов для отчёта за {MONTHS_RU[month]} {year}.")
 
+    validate_monthly_snapshots(start_snapshot, end_snapshot, daily_snapshot_rows)
+    base_currency = normalize_operation_currency(daily_snapshot_rows[-1]["currency"])
     positions_month_start_raw = list(get_positions_for_snapshot(session, start_snapshot["id"])) if start_snapshot else []
     positions_month_end_raw = list(get_positions_for_snapshot(session, end_snapshot["id"]))
     asset_alias_rows = list(get_asset_alias_rows(session))
@@ -211,6 +192,10 @@ def build_monthly_report_payload(
     income_event_rows = list(get_income_events_for_period(session, report_account_id, period_start, period_end))
     instrument_eod_rows = list(get_instrument_eod_rows(session, report_account_id, period_start, period_end_exclusive))
 
+    positions_month_start_raw, positions_month_end_raw, instrument_eod_rows, excluded_currencies = comparable_positions(
+        positions_month_start_raw, positions_month_end_raw, instrument_eod_rows,
+        alias_by_instrument_uid, alias_by_figi, base_currency,
+    )
     positions_month_start = _normalize_positions(
         positions_month_start_raw,
         alias_by_instrument_uid,
@@ -229,7 +214,6 @@ def build_monthly_report_payload(
         alias_by_instrument_uid,
         alias_by_figi,
     )
-    base_currency = normalize_operation_currency(_resolve_currency(daily_snapshot_rows, positions_current))
     (
         normalized_income_events,
         income_net_by_day,
@@ -241,20 +225,11 @@ def build_monthly_report_payload(
         base_currency=base_currency,
     )
 
-    twr_series = compute_twr_timeseries(session, report_account_id)
-    twr_by_date: dict[date, Decimal] = {}
-    if twr_series is not None:
-        series_dates, _values, series_returns = twr_series
-        period_twr_by_date = rebase_twr_to_period(
-            series_dates,
-            series_returns,
-            period_start,
-            period_end_exclusive,
-        )
-        twr_by_date = {
-            item_date: normalize_decimal(round(item_return * 100.0, 6))
-            for item_date, item_return in period_twr_by_date.items()
-        }
+    external = get_external_cashflows_raw(session, report_account_id, currency=base_currency)
+    twr_by_date = period_twr(
+        compute_twr_timeseries(session, report_account_id, external),
+        period_start, period_end_exclusive,
+    )
 
     timeseries_daily = _build_timeseries_daily(
         daily_snapshot_rows,
@@ -272,21 +247,19 @@ def build_monthly_report_payload(
         operation_cashflows_by_currency_day=operation_aggregates["cashflows_by_currency_day"],
     )
 
+    timeseries_daily, valuation_flow = valuation_series(
+        timeseries_daily, daily_snapshot_rows, start_snapshot, external,
+    )
     operation_cashflows_by_currency = build_operation_cashflows_for_snapshot_interval(
         operation_aggregates["cashflows_by_currency_day"],
         period_start - timedelta(days=1),
         period_end,
     )
-    base_period_cashflows = None
-    if base_currency != "UNKNOWN":
-        base_period_cashflows = next(
-            (item for item in operation_cashflows_by_currency if item["currency"] == base_currency),
-            None,
-        )
-    deposits = normalize_decimal(base_period_cashflows["deposits"]) if base_period_cashflows else Decimal("0")
-    withdrawals = (
-        normalize_decimal(base_period_cashflows["withdrawals"]) if base_period_cashflows else Decimal("0")
+    base_period_cashflows = next(
+        (item for item in operation_cashflows_by_currency if item["currency"] == base_currency), {}
     )
+    deposits = normalize_decimal(base_period_cashflows.get("deposits"))
+    withdrawals = normalize_decimal(base_period_cashflows.get("withdrawals"))
     net_external_flow = deposits - withdrawals
     coupon_net, dividend_net = get_income_for_period(
         session,
@@ -304,12 +277,13 @@ def build_monthly_report_payload(
             report_account_id,
             period_start_dt,
             period_end_exclusive_dt,
+            currency=base_currency,
         )
     )
-    commissions = normalize_decimal(get_commissions_for_period(session, report_account_id, period_start_dt, period_end_dt))
-    taxes = normalize_decimal(get_taxes_for_period(session, report_account_id, period_start_dt, period_end_dt))
+    commissions = normalize_decimal(get_commissions_for_period(session, report_account_id, period_start_dt, period_end_dt, currency=base_currency))
+    taxes = normalize_decimal(get_taxes_for_period(session, report_account_id, period_start_dt, period_end_dt, currency=base_currency))
     tax_refunds = normalize_decimal(
-        get_tax_refunds_for_period(session, report_account_id, period_start_dt, period_end_dt)
+        get_tax_refunds_for_period(session, report_account_id, period_start_dt, period_end_dt, currency=base_currency)
     )
     income_by_currency = [
         {
@@ -332,6 +306,7 @@ def build_monthly_report_payload(
                 date(year + 1, 1, 1),
             )[0],
             period_end_exclusive_dt,
+            currency=base_currency,
         )
     )
 
@@ -358,18 +333,16 @@ def build_monthly_report_payload(
         period_start_dt,
         period_end_exclusive_dt,
     )
-    income_by_asset_raw, _income_total = compute_income_by_asset_net(
-        session,
-        report_account_id,
-        period_start_dt,
-        period_end_exclusive_dt,
-    )
     realized_by_asset = _normalize_realized_rows(realized_by_asset_raw, alias_by_figi)
     income_by_asset = _build_income_by_asset_rows(normalized_income_events)
     if not income_by_asset:
+        income_by_asset_raw, _ = compute_income_by_asset_net(
+            session, report_account_id, period_start_dt, period_end_exclusive_dt,
+        )
         income_by_asset = _normalize_realized_rows(income_by_asset_raw, alias_by_figi)
         for row in income_by_asset:
             row["income_kind"] = "income"
+            row["currency"] = base_currency
     open_pl_end = _build_open_pl_end_rows(positions_current)
 
     start_value, start_snapshot_id = _resolve_start_metrics(start_snapshot, timeseries_daily)
@@ -379,6 +352,7 @@ def build_monthly_report_payload(
         period_end=period_end,
         end_snapshot=end_snapshot,
         daily_rows=timeseries_daily,
+        valuation_flow=valuation_flow,
         positions_current=positions_current,
         deposits=deposits,
         withdrawals=withdrawals,
@@ -399,7 +373,11 @@ def build_monthly_report_payload(
         net_external_flow=net_external_flow,
         period_twr_pct=period_twr_pct,
     )
-    summary_metrics["open_pl_end_total"] = normalize_decimal(get_unrealized_at_period_end(session, report_account_id, period_end_exclusive_dt))
+    summary_metrics["open_pl_end_total"] = (
+        sum((row["amount"] for row in open_pl_end), Decimal(0))
+        if excluded_currencies
+        else normalize_decimal(get_unrealized_at_period_end(session, report_account_id, period_end_exclusive_dt))
+    )
 
     positions_missing_label_count = sum(1 for row in positions_current if not ((row.get("ticker") or "").strip() or (row.get("name") or "").strip()))
 
@@ -450,6 +428,7 @@ def build_monthly_report_payload(
             "unknown_income_currency_warning": any(
                 row["currency"] == "UNKNOWN" for row in income_by_currency
             ),
+            "excluded_position_currencies": excluded_currencies,
             "unsupported_operation_currencies": [
                 item["currency"]
                 for item in operation_cashflows_by_currency

@@ -1,305 +1,104 @@
-import ast
 import unittest
-from contextlib import contextmanager
-from copy import deepcopy
-from datetime import date, datetime, time, timedelta, timezone
-from pathlib import Path
+from contextlib import nullcontext
+from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
+from types import SimpleNamespace
+from unittest import mock
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CHARTS_FILE = PROJECT_ROOT / "src" / "financetracker" / "bot" / "charts.py"
-
-
-def local_bounds_utc_naive(start: date, end: date, zone: ZoneInfo):
-    return (
-        datetime.combine(start, time.min, tzinfo=zone)
-        .astimezone(timezone.utc)
-        .replace(tzinfo=None),
-        datetime.combine(end, time.min, tzinfo=zone)
-        .astimezone(timezone.utc)
-        .replace(tzinfo=None),
-    )
-
-
-def load_function(name: str, namespace: dict):
-    module_ast = ast.parse(CHARTS_FILE.read_text(encoding="utf-8"), filename=str(CHARTS_FILE))
-    for node in module_ast.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            copied = deepcopy(node)
-            copied.returns = None
-            for arg in (*copied.args.args, *copied.args.kwonlyargs):
-                arg.annotation = None
-            exec(compile(ast.Module(body=[copied], type_ignores=[]), str(CHARTS_FILE), "exec"), namespace)
-            return namespace[name]
-    raise AssertionError(f"function {name} not found")
-
-
-class FakeFigure:
-    def tight_layout(self, *_args, **_kwargs):
-        return None
-
-    def savefig(self, *_args, **_kwargs):
-        return None
-
-    def get_facecolor(self):
-        return "white"
-
-
-class FakeAxes:
-    def __init__(self):
-        self.bar_values = None
-
-    def bar(self, _x, values, **_kwargs):
-        self.bar_values = list(values)
-
-    def __getattr__(self, _name):
-        return lambda *_args, **_kwargs: None
-
-
-class FakePlot:
-    def __init__(self):
-        self.axes = FakeAxes()
-
-    def subplots(self, *_args, **_kwargs):
-        return FakeFigure(), self.axes
-
-    def close(self, *_args, **_kwargs):
-        return None
+from financetracker.bot import charts, handlers, queries, runtime, year_summary_service
 
 
 class YearMonthlyDeltaContractTests(unittest.TestCase):
-    def _render_deltas(
-        self,
-        portfolio_values,
-        monthly_external_flows,
-        monthly_deposits=None,
-        *,
-        first_snapshot_date=None,
-        pre_period_value=None,
-        external_flow_after_first_snapshot=0,
-    ):
-        months = [date(2026, month, 1) for month in range(1, len(portfolio_values) + 1)]
-        portfolio_rows = [
-            {"month_start": month, "total_value": value}
-            for month, value in zip(months, portfolio_values)
+    def _chart(self, operations, *, opening=100, final=100, prior=True):
+        base = datetime(2025, 12, 31, 20, tzinfo=timezone.utc) if prior else datetime(2026, 1, 1, 9, tzinfo=timezone.utc)
+        end = datetime(2026, 2, 20, 17, tzinfo=timezone.utc)
+        first = dict(snapshot_at=base, total_value=opening, currency="RUB")
+        snapshots = [
+            dict(month_start=date(2026, 1, 1), snapshot_at=datetime(2026, 1, 30, 17, tzinfo=timezone.utc), total_value=100),
+            dict(month_start=date(2026, 2, 1), snapshot_at=end, total_value=final),
         ]
-        flow_rows = [
-            {"month_start": month, "amount": monthly_external_flows.get(month, 0)}
-            for month in months
-            if month in monthly_external_flows
+
+        def flows(session, account, *, currency, after, through):
+            self.assertEqual((currency, after, through), ("RUB", base, end))
+            return [
+                dict(date=at, operation_type="OPERATION_TYPE_INPUT" if value > 0 else "OPERATION_TYPE_OUTPUT", amount=value)
+                for at, value in operations if after < at <= through
+            ]
+
+        axes = mock.MagicMock()
+        with (
+            mock.patch.object(charts, "db_session", return_value=nullcontext(object())),
+            mock.patch.object(charts, "resolve_reporting_account_id", return_value="acc"),
+            mock.patch.object(charts, "get_monthly_portfolio_values", return_value=snapshots),
+            mock.patch.object(charts, "get_last_snapshot_before_date", return_value=first if prior else None),
+            mock.patch.object(charts, "get_first_snapshot_in_period", return_value=first) as fallback,
+            mock.patch.object(charts, "get_external_cashflows_raw", side_effect=flows),
+            mock.patch.object(charts, "plt") as plot,
+        ):
+            plot.subplots.return_value = mock.MagicMock(), axes
+            charts.build_year_monthly_delta_chart("unused.png", 2026, date(2026, 3, 1))
+            self.assertEqual(fallback.called, not prior)
+        return axes.bar.call_args.args[1]
+
+    def test_withdrawal_only_month(self):
+        self.assertEqual(self._chart([(datetime(2026, 2, 2, tzinfo=timezone.utc), -50)], final=50), [0, 0])
+
+    def test_net_flow_includes_late_january_deposit_and_ignores_future_deposit(self):
+        flows = [
+            (datetime(2026, 1, 31, tzinfo=timezone.utc), 30),
+            (datetime(2026, 2, 20, 17, tzinfo=timezone.utc), -10),
+            (datetime(2026, 2, 20, 18, tzinfo=timezone.utc), 75),
         ]
-        deposit_rows = [
-            {"month_start": month, "amount": (monthly_deposits or {}).get(month, 0)}
-            for month in months
-            if month in (monthly_deposits or {})
-        ]
-        plot = FakePlot()
+        self.assertEqual(self._chart(flows, final=120), [0, 0])
 
-        @contextmanager
-        def fake_db_session():
-            yield object()
+    def test_first_valuation_excludes_contribution_already_in_opening(self):
+        self.assertEqual(self._chart([(datetime(2026, 1, 1, 9, tzinfo=timezone.utc), 100)], prior=False), [0, 0])
 
-        namespace = {
-            "date": date,
-            "datetime": datetime,
-            "time": time,
-            "timedelta": timedelta,
-            "TZ": timezone.utc,
-            "local_reporting_bounds_utc": (
-                lambda start, end: local_bounds_utc_naive(start, end, ZoneInfo("UTC"))
-            ),
-            "db_session": fake_db_session,
-            "resolve_reporting_account_id": lambda _session: "acc",
-            "get_monthly_portfolio_values": lambda *_args: portfolio_rows,
-            "get_monthly_deposits": lambda *_args: deposit_rows,
-            "get_monthly_net_external_flows": lambda *_args: flow_rows,
-            "get_first_snapshot_in_period": lambda *_args: {
-                "snapshot_date": first_snapshot_date or months[0],
-                "total_value": portfolio_values[0],
-            },
-            "get_last_snapshot_before_date": lambda *_args: (
-                {"snapshot_date": months[0] - timedelta(days=1), "total_value": pre_period_value}
-                if pre_period_value is not None
-                else None
-            ),
-            "get_deposits_sum_for_period": lambda *_args: 0,
-            "get_net_external_flow_for_period": lambda *_args: external_flow_after_first_snapshot,
-            "plt": plot,
-            "set_chart_header": lambda *_args, **_kwargs: None,
-            "apply_chart_style": lambda *_args, **_kwargs: None,
-            "rub_axis_formatter": None,
-            "CHART_COLORS": {"positive": "green", "negative": "red", "neutral": "gray", "spine": "line"},
-            "format_month_short_label": lambda value: str(value.month),
-            "fmt_compact_rub": lambda value, **_kwargs: str(value),
-            "build_month_tick_labels": lambda values: [str(value.month) for value in values],
-            "annotate_bar_values": lambda *_args, **_kwargs: None,
-            "REPORTING_ACCOUNT_UNAVAILABLE_TEXT": "unavailable",
-        }
-        build_chart = load_function("build_year_monthly_delta_chart", namespace)
-        build_chart("unused.png", 2026, date(2027, 1, 1))
-        return plot.axes.bar_values
-
-    def test_withdrawal_only_month_has_zero_market_delta(self):
-        deltas = self._render_deltas(
-            [100, 50],
-            {date(2026, 2, 1): -50},
-        )
-
-        self.assertEqual(deltas, [0, 0])
-
-    def test_mixed_deposit_and_withdrawal_month_uses_net_external_flow(self):
-        deltas = self._render_deltas(
-            [100, 120],
-            {date(2026, 2, 1): 20},
-            {date(2026, 2, 1): 30},
-        )
-
-        self.assertEqual(deltas, [0, 0])
-
-    def test_first_snapshot_on_period_start_is_baseline_and_does_not_reapply_its_deposit(self):
-        deltas = self._render_deltas(
-            [100],
-            {date(2026, 1, 1): 100},
-            first_snapshot_date=date(2026, 1, 1),
-            pre_period_value=None,
-            external_flow_after_first_snapshot=0,
-        )
-
-        self.assertEqual(deltas, [0])
-
-    def test_pre_period_baseline_includes_period_start_flow(self):
-        deltas = self._render_deltas(
-            [100],
-            {date(2026, 1, 1): 100},
-            first_snapshot_date=date(2026, 1, 1),
-            pre_period_value=0,
-        )
-
-        self.assertEqual(deltas, [0])
+    def test_local_january_first_deposit_is_previous_utc_date(self):
+        self.assertEqual(self._chart([(datetime(2025, 12, 31, 21, 30, tzinfo=timezone.utc), 100)], opening=0), [0, 0])
 
 
-class YearChartTimezoneBoundaryTests(unittest.TestCase):
-    def _namespace(self, **overrides):
-        plot = FakePlot()
+class YearCommandBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_command_passes_local_dates_to_snapshot_sql_and_utc_instants_to_operations(self):
+        class LeapDay(datetime):
+            @classmethod
+            def now(cls, tz):
+                return datetime(2024, 2, 29, 12, tzinfo=tz)
 
-        @contextmanager
-        def fake_db_session():
-            yield object()
+        for zone_name in ("UTC", "Europe/Moscow"):
+            for year in (2025, None):
+                zone = ZoneInfo(zone_name)
+                start = date(year or 2024, 1, 1)
+                end = date(2026, 1, 1) if year else date(2024, 3, 1)
+                utc = tuple(datetime.combine(d, time.min, tzinfo=zone).astimezone(timezone.utc) for d in (start, end))
+                session = mock.MagicMock()
+                session.execute.return_value.mappings.return_value.all.return_value = []
+                update = SimpleNamespace(message=mock.AsyncMock(), effective_chat=SimpleNamespace(id=1))
+                context = SimpleNamespace(args=[str(year)] if year else [], bot=object())
+                with (
+                    self.subTest(zone=zone_name, year=year),
+                    mock.patch.object(year_summary_service, "datetime", LeapDay),
+                    mock.patch.object(year_summary_service, "TZ", zone),
+                    mock.patch.object(handlers, "TZ", zone),
+                    mock.patch.object(charts, "TZ", zone),
+                    mock.patch.object(runtime, "TZ", zone),
+                    mock.patch.object(queries, "TZ_NAME", zone_name),
+                    mock.patch.object(charts, "db_session", return_value=nullcontext(session)),
+                    mock.patch.object(charts, "resolve_reporting_account_id", return_value="acc"),
+                    mock.patch.object(handlers, "log_update_received"),
+                    mock.patch.object(handlers, "require_authorized_private_chat", return_value=True),
+                    mock.patch.object(handlers, "safe_send_message"),
+                    mock.patch.object(handlers, "_new_private_temp_path", return_value="unused.png"),
+                    mock.patch.object(handlers, "build_year_summary", return_value=("summary", "", "label")) as summary,
+                ):
+                    await handlers.cmd_year(update, context)
+                    self.assertEqual(summary.call_args.kwargs["period"][:2], utc)
+                    params = [call.args[1] for call in session.execute.call_args_list]
+                    dates = [(p["from_date"], p["to_date"]) for p in params if "from_date" in p]
+                    operations = [(p["from_dt"], p["to_dt"]) for p in params if "from_dt" in p]
+                    self.assertEqual(dates, [(start, end)] * 2)
+                    self.assertEqual(operations, [utc] * 2)  # No valuation means no delta query.
 
-        zone = ZoneInfo("Europe/Moscow")
-        namespace = {
-            "date": date,
-            "datetime": datetime,
-            "time": time,
-            "timedelta": timedelta,
-            "TZ": zone,
-            "local_reporting_bounds_utc": (
-                lambda start, end: local_bounds_utc_naive(start, end, zone)
-            ),
-            "db_session": fake_db_session,
-            "resolve_reporting_account_id": lambda _session: "acc",
-            "get_monthly_portfolio_values": lambda *_args: [],
-            "get_monthly_deposits": lambda *_args: [],
-            "get_monthly_iis_tax_deductions": lambda *_args: [],
-            "get_monthly_net_external_flows": lambda *_args: [],
-            "get_first_snapshot_in_period": lambda *_args: None,
-            "get_last_snapshot_before_date": lambda *_args: None,
-            "get_net_external_flow_for_period": lambda *_args: 0,
-            "plt": plot,
-            "set_chart_header": lambda *_args, **_kwargs: None,
-            "apply_chart_style": lambda *_args, **_kwargs: None,
-            "rub_axis_formatter": None,
-            "CHART_COLORS": {
-                "positive": "green",
-                "negative": "red",
-                "neutral": "gray",
-                "spine": "line",
-            },
-            "format_month_short_label": lambda value: str(value.month),
-            "fmt_compact_rub": lambda value, **_kwargs: str(value),
-            "build_month_tick_labels": lambda values: [str(value.month) for value in values],
-            "annotate_bar_values": lambda *_args, **_kwargs: None,
-            "REPORTING_ACCOUNT_UNAVAILABLE_TEXT": "unavailable",
-        }
-        namespace.update(overrides)
-        return namespace, plot
-
-    def test_year_chart_queries_use_local_civil_utc_bounds(self):
-        calls = []
-
-        def capture_portfolio(_session, _account_id, start, end, _is_ytd):
-            calls.append((start, end))
-            return []
-
-        namespace, _plot = self._namespace(
-            get_monthly_portfolio_values=capture_portfolio,
-            get_monthly_deposits=lambda _session, _account_id, start, end: calls.append((start, end)) or [],
-            get_monthly_iis_tax_deductions=(
-                lambda _session, _account_id, start, end: calls.append((start, end)) or []
-            ),
-        )
-        build_chart = load_function("build_year_chart", namespace)
-
-        build_chart("unused.png", 2026, date(2026, 1, 2))
-
-        expected = (datetime(2025, 12, 31, 21), datetime(2026, 1, 1, 21))
-        self.assertEqual(calls, [expected, expected, expected])
-
-    def test_year_monthly_delta_includes_local_jan1_deposit_stored_previous_utc_day(self):
-        operation_at = datetime(2025, 12, 31, 21, 30)
-
-        def monthly_flows(_session, _account_id, start, end):
-            if start <= operation_at < end:
-                return [{"month_start": date(2026, 1, 1), "amount": 100}]
-            return []
-
-        namespace, plot = self._namespace(
-            get_monthly_portfolio_values=lambda *_args: [
-                {"month_start": date(2026, 1, 1), "total_value": 100}
-            ],
-            get_monthly_net_external_flows=monthly_flows,
-            get_first_snapshot_in_period=lambda *_args: {
-                "snapshot_date": date(2026, 1, 1),
-                "total_value": 100,
-            },
-            get_last_snapshot_before_date=lambda *_args: {
-                "snapshot_date": date(2025, 12, 31),
-                "total_value": 0,
-            },
-        )
-        build_chart = load_function("build_year_monthly_delta_chart", namespace)
-
-        build_chart("unused.png", 2026, date(2026, 1, 2))
-
-        self.assertEqual(plot.axes.bar_values, [0])
-
-    def test_first_snapshot_fallback_uses_local_bounds_but_date_snapshot_helpers(self):
-        snapshot_calls = []
-        flow_calls = []
-
-        def first_snapshot(_session, _account_id, start, end):
-            snapshot_calls.append((start, end))
-            return {"snapshot_date": date(2026, 1, 1), "total_value": 100}
-
-        namespace, _plot = self._namespace(
-            get_monthly_portfolio_values=lambda *_args: [
-                {"month_start": date(2026, 1, 1), "total_value": 100}
-            ],
-            get_first_snapshot_in_period=first_snapshot,
-            get_net_external_flow_for_period=(
-                lambda _session, _account_id, start, end: flow_calls.append((start, end)) or 0
-            ),
-        )
-        build_chart = load_function("build_year_monthly_delta_chart", namespace)
-
-        build_chart("unused.png", 2026, date(2026, 1, 2))
-
-        self.assertEqual(snapshot_calls, [(date(2026, 1, 1), date(2026, 2, 1))])
-        self.assertEqual(
-            flow_calls,
-            [(datetime(2026, 1, 1, 21), datetime(2026, 1, 31, 21))],
-        )
 
 if __name__ == "__main__":
     unittest.main()

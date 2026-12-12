@@ -13,6 +13,7 @@ from financetracker.domain.rebalance import (
 )
 from financetracker.reporting.payload_timeseries import (
     compute_period_pnl,
+    day_result,
     find_best_and_worst_day,
 )
 from financetracker.reporting.runtime import TZ, normalize_decimal
@@ -107,8 +108,10 @@ def build_summary_metrics(
     start_value: Decimal | None,
     net_external_flow: Decimal,
     period_twr_pct: Decimal | None,
+    valuation_flow: Decimal,
 ) -> dict[str, Any]:
-    end_value = normalize_decimal(end_snapshot.get("total_value")) if end_snapshot is not None else None
+    raw_value = end_snapshot.get("total_value") if end_snapshot else None
+    end_value = normalize_decimal(raw_value) if raw_value is not None else None
     current_value = end_value
     period_pnl_abs, period_pnl_pct = compute_period_pnl(
         start_snapshot=start_snapshot,
@@ -117,6 +120,15 @@ def build_summary_metrics(
         net_external_flow=net_external_flow,
         daily_rows=daily_rows,
     )
+
+    valuation_pnl_abs = valuation_pnl_pct = None
+    if end_value is not None and start_value is not None and (start_snapshot or len(daily_rows) > 1):
+        valuation_pnl_abs = end_value - start_value - valuation_flow
+        if start_value:
+            valuation_pnl_pct = valuation_pnl_abs * Decimal(100) / start_value
+    if period_pnl_abs != valuation_pnl_abs:
+        # The v1 fields cannot describe a result using different flows.
+        period_pnl_abs = period_pnl_pct = None
 
     top_holding = positions_current[0] if positions_current else None
     best_day, worst_day = find_best_and_worst_day(daily_rows)
@@ -135,6 +147,10 @@ def build_summary_metrics(
         "start_value": start_value,
         "end_value": end_value,
         "current_value": current_value,
+        "valuation_at": end_snapshot.get("snapshot_at") if end_snapshot else None,
+        "valuation_net_external_flow": valuation_flow,
+        "valuation_pnl_abs": valuation_pnl_abs,
+        "valuation_pnl_pct": valuation_pnl_pct,
         "period_pnl_abs": period_pnl_abs,
         "period_pnl_pct": period_pnl_pct,
         "period_twr_pct": period_twr_pct,
@@ -159,8 +175,8 @@ def build_summary_metrics(
         "top_holding_value": normalize_decimal(top_holding.get("position_value")) if top_holding is not None else None,
         "top_holding_weight_pct": normalize_decimal(top_holding.get("weight_pct")) if top_holding is not None else None,
         "best_day_date": best_day.get("date") if best_day is not None else None,
-        "best_day_pnl": normalize_decimal(best_day.get("day_pnl")) if best_day is not None else None,
+        "best_day_pnl": day_result(best_day) if best_day is not None else None,
         "worst_day_date": worst_day.get("date") if worst_day is not None else None,
-        "worst_day_pnl": normalize_decimal(worst_day.get("day_pnl")) if worst_day is not None else None,
+        "worst_day_pnl": day_result(worst_day) if worst_day is not None else None,
         "income_events_count": income_events_count,
     }

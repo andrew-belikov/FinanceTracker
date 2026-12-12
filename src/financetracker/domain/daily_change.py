@@ -22,10 +22,13 @@ def pair_positions(first, last):
     for key in sorted(before.keys() | after.keys()):
         left, right = before.get(key, {}), after.get(key, {})
         metadata = right or left
+        currency = metadata.get("currency")
+        if left and right and str(left.get("currency")).upper() != str(right.get("currency")).upper():
+            currency = "UNKNOWN"
         result.append({
             "identity": key, "figi": metadata["figi"],
             "ticker": metadata.get("ticker"), "name": metadata.get("name"),
-            "currency": metadata.get("currency"), "instrument_type": metadata.get("instrument_type"),
+            "currency": currency, "instrument_type": metadata.get("instrument_type"),
             "first_value": left.get("position_value"), "last_value": right.get("position_value"),
             "first_quantity": left.get("quantity"), "last_quantity": right.get("quantity"),
             "first_nkd": left.get("current_nkd"), "last_nkd": right.get("current_nkd"),

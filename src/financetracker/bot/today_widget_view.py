@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from financetracker.bot.intraday_daily_push import _pct, _rub, _stamp
 from financetracker.bot.runtime import TZ, db_session
-from financetracker.bot.today_report import build_today_change, load_today_inputs
+from financetracker.bot.today_report import OPERATIONS_PENDING, build_today_change, load_today_inputs
 from financetracker.database.models import IntradayPortfolioSnapshot
 
 
@@ -42,6 +42,8 @@ def build_today_widget_data() -> str:
         "line": line,
         "stops": [stop for stop in stops if stop[2] != current_time],
     }
+    if events is None:
+        return _encode({**state, "notice": OPERATIONS_PENDING})
     if day.baseline is None:
         return _encode({**state, "notice": "Нет предыдущей оценки для сравнения."})
     if day.baseline.currency.upper() != current.currency.upper():

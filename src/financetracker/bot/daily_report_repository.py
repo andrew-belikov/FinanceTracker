@@ -10,8 +10,10 @@ from financetracker.bot.runtime import (
     IIS_TAX_DEDUCTION_CATEGORY, INCOME_TAX_OPERATION_TYPES, TZ, WITHDRAWAL_OPERATION_TYPES,
 )
 from financetracker.database.models import PayoutCalendarEvent, PortfolioSnapshot
+from financetracker.database.operation_sync import has_operations_through
 from financetracker.database.operations import operations_dedup_statement
 from financetracker.domain.daily_change import pair_positions
+from financetracker.domain.cashflows import normalize_operation_currency
 
 
 def load_today_day(session, account_id):
@@ -41,14 +43,26 @@ def report_bounds(day):
     return first.observed_at, valued[-1].observed_at
 
 
+def intraday_report_events(session, day):
+    valued = [row for row in day.snapshots if row.total_value is not None]
+    if len(valued) < 2:
+        raise ValueError("Нет минутных данных для повторной отправки выбранного дня.")
+    start, end = report_bounds(day)
+    if not has_operations_through(session, day.account_id, end):
+        raise ValueError("Операции на момент последней оценки ещё не загружены.")
+    return get_daily_report_events(
+        session, day.account_id, day.observed_date, valued[-1].currency, start=start, end=end,
+    )
+
+
 def get_daily_report_events(session, account_id, report_date, currency, *, start=None, end=None):
     """Use executed operations in (start, end]; schedules are informational only."""
     start = start or datetime.combine(report_date, datetime.min.time(), tzinfo=TZ)
     end = end or start + timedelta(days=1)
     rows = session.execute(operations_dedup_statement("""
         SELECT d.figi, d.name, d.operation_type, d.cashflow_category, d.amount, d.currency,
-               o.quantity_done, o.quantity, o.price, o.accrued_int, o.instrument_type
-        FROM operations_dedup d JOIN operations o ON o.id = d.id
+               d.quantity_done, d.quantity, d.price, d.accrued_int, d.instrument_type
+        FROM operations_dedup d
         WHERE d.account_id = :account_id AND d.date > :start AND d.date <= :end
           AND d.state = :state
         ORDER BY d.date, d.id
@@ -57,7 +71,7 @@ def get_daily_report_events(session, account_id, report_date, currency, *, start
     events = []
     for row in rows:
         typ, amount = row["operation_type"], row["amount"]
-        if str(row.get("currency") or currency).upper() != currency.upper():
+        if normalize_operation_currency(row.get("currency")) != currency.upper():
             events.append({"kind": "unsupported_currency", "amount": 0,
                            "flow": typ in DEPOSIT_OPERATION_TYPES + WITHDRAWAL_OPERATION_TYPES})
             continue

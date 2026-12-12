@@ -17,6 +17,21 @@ from financetracker.bot import charts  # noqa: E402
 
 
 class HistoryChartTests(unittest.TestCase):
+    def test_missing_values_are_omitted_and_zero_is_not(self):
+        rows = [{"snapshot_date": date(2026, 1, day), "total_value": value}
+                for day, value in [(1, 1000), (3, None), (8, 0), (9, None)]]
+        with (
+            mock.patch.object(charts, "db_session", return_value=nullcontext(object())),
+            mock.patch.object(charts, "resolve_reporting_account_id", return_value="acc"),
+            mock.patch.object(charts, "get_portfolio_timeseries", return_value=rows),
+            mock.patch.object(charts, "get_deposits_by_date", return_value=[]),
+            mock.patch.object(charts, "get_iis_tax_deductions_by_date", return_value=[]),
+            mock.patch.object(charts, "set_chart_header") as header,
+            mock.patch("matplotlib.figure.Figure.savefig"),
+        ):
+            self.assertTrue(charts.build_history_chart("unused.png"))
+            self.assertIn("Последняя оценка 08.01.2026", header.call_args.args[2])
+
     def test_build_history_chart_marks_peak_with_date_and_value(self):
         timeseries = [
             {"snapshot_date": date(2026, 1, 1), "total_value": 100000},

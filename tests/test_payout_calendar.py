@@ -12,8 +12,9 @@ from sqlalchemy.orm import sessionmaker
 
 from financetracker.tracker import app as tracker_app
 from financetracker.tracker import payout_calendar_sync
+from financetracker.domain.payouts import resolve_payout_amount
 
-from financetracker.bot.services import render_payout_calendar_text
+from financetracker.bot.payout_service import render_payout_calendar_text
 from financetracker.bot.payout_repository import get_payout_calendar_events
 from financetracker.bot import jobs as bot_jobs
 
@@ -294,6 +295,40 @@ class PayoutCalendarSyncTests(unittest.TestCase):
             Decimal(str(rows[0]["previous_coupon_amount_per_unit"])),
             Decimal("13.03"),
         )
+
+    def test_coupon_reference_survives_rollover_only_for_same_issue_and_currency(self):
+        first = {"couponDate": "2026-09-06T10:00:00Z", "payOneBond": {"units": "2", "currency": "rub"}}
+        known = {
+            "couponDate": "2026-09-07T10:00:00Z",
+            "payOneBond": {"units": "13", "nano": 30_000_000, "currency": "rub"},
+        }
+        future = {"couponDate": "2026-10-07T10:00:00Z"}
+        with self.Session() as session:
+            self.add_portfolio(session)
+
+            def refresh(day, events):
+                today = date(2026, 9, day)
+                stats = payout_calendar_sync.sync_payout_calendar_for_account(
+                    session, "account", api_get_bond_coupons=lambda *_: events,
+                    api_get_dividends=lambda *_: [], local_today=lambda: today,
+                    local_tz=tracker_app.LOCAL_TZ, horizon_days=90,
+                    dividend_record_lookback_days=1, logger=tracker_app.logger,
+                )
+                session.commit()
+                self.assertEqual(stats["failed"], 0)
+                return get_payout_calendar_events(session, "account", today, date(2026, 11, 30))
+
+            for rows in (refresh(6, [first, known, future]), refresh(8, [future]), refresh(9, [future])):
+                self.assertEqual(rows[-1]["currency"], "RUB")
+                self.assertEqual(resolve_payout_amount(rows[-1], Decimal("13")), (Decimal("113.36"), True))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(session.query(tracker_app.PayoutCalendarEvent).count(), 2)
+            for currency in ("usd", "", "UNKNOWN"):
+                row, = refresh(10, [dict(future, payOneBond={"units": "0", "currency": currency})])
+                self.assertIsNone(row["previous_coupon_amount_per_unit"])
+            session.query(tracker_app.PortfolioPosition).filter_by(figi="BOND1").one().instrument_uid = "other"
+            row, = refresh(11, [dict(future, payOneBond={"units": "0", "currency": "rub"})])
+            self.assertIsNone(row["previous_coupon_amount_per_unit"])
 
     def test_successful_empty_refresh_removes_cancelled_event(self):
         with self.Session() as session:

@@ -39,3 +39,23 @@ def url_host(url: str) -> str:
 def url_path(url: str) -> str:
     parts = url.split("/", 3)
     return "/" + parts[3] if len(parts) > 3 else "/"
+
+
+def required_quotation(value: object) -> float:
+    """Parse an explicit T-Invest quotation without defaulting malformed input to zero."""
+    if not isinstance(value, dict) or not {"units", "nano"}.intersection(value):
+        raise ValueError("Missing broker quotation")
+
+    def component(field: str) -> int:
+        raw = value.get(field, 0)
+        if isinstance(raw, bool) or not (
+            isinstance(raw, int)
+            or isinstance(raw, str) and raw.isascii() and raw.removeprefix("-").isdecimal()
+        ):
+            raise ValueError("Invalid broker quotation component")
+        return int(raw)
+
+    units, nano = component("units"), component("nano")
+    if not -(2**63) <= units < 2**63 or abs(nano) >= 10**9 or units * nano < 0:
+        raise ValueError("Broker quotation out of range")
+    return units + nano / 1e9

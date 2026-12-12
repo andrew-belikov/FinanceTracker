@@ -7,6 +7,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Callable, Optional
 
+from sqlalchemy import func, select
+
 from financetracker.common.time_utils import utc_now
 from financetracker.database.models import PayoutCalendarEvent, PortfolioPosition, PortfolioSnapshot
 from financetracker.tracker.payloads import json_value as get_json_value, to_int
@@ -130,6 +132,7 @@ def _replace_position_payout_events(
     local_tz,
 ) -> int:
     seen_uids: set[str] = set()
+    unpublished: set[str] = set()
     stored = 0
 
     for event in source_events:
@@ -176,6 +179,8 @@ def _replace_position_payout_events(
         if amount_per_unit is not None and amount_per_unit <= 0:
             amount_per_unit = None
         currency = get_json_value(money, "currency") if isinstance(money, dict) else None
+        if event_type == "coupon" and money is None:
+            unpublished.add(event_uid)
         _upsert_payout_calendar_event(
             db,
             account_id=account_id,
@@ -206,6 +211,22 @@ def _replace_position_payout_events(
     if seen_uids:
         stale_query = stale_query.filter(~PayoutCalendarEvent.event_uid.in_(seen_uids))
     stale_query.delete(synchronize_session=False)
+    if unpublished:
+        # Only a completely unpublished payment can be estimated this way.
+        # An explicit missing/unknown currency stays UNKNOWN.
+        history = db.query(PayoutCalendarEvent).filter_by(
+            account_id=account_id, figi=position.figi,
+            instrument_uid=position.instrument_uid, event_type="coupon",
+        ).order_by(PayoutCalendarEvent.payment_date, PayoutCalendarEvent.id)
+        known_since = {}
+        for coupon in history:
+            if coupon.event_uid in unpublished:
+                if len(known_since) == 1:
+                    code, since = next(iter(known_since.items()))
+                    if since < coupon.payment_date:
+                        coupon.currency = code
+            elif coupon.amount_per_unit and coupon.currency not in (None, "", "UNKNOWN"):
+                known_since.setdefault(coupon.currency, coupon.payment_date)
     return stored
 
 
@@ -278,7 +299,26 @@ def sync_payout_calendar_for_account(
                 {"account_id": account_id, "figi": position.figi, "event_type": event_type},
             )
 
-    db.query(PayoutCalendarEvent).filter(PayoutCalendarEvent.account_id == account_id, PayoutCalendarEvent.payment_date < period_start).delete(synchronize_session=False)
+    # Keep one known past amount per issue and currency, outside the displayed window.
+    event = PayoutCalendarEvent
+    known = select(
+        event.id,
+        func.row_number().over(
+            partition_by=(event.figi, event.instrument_uid, event.currency),
+            order_by=(event.payment_date.desc(), event.id.desc()),
+        ).label("rank"),
+    ).where(
+        event.account_id == account_id,
+        event.payment_date < period_start,
+        event.event_type == "coupon",
+        event.amount_per_unit > 0,
+        event.currency.notin_(("", "UNKNOWN")),
+    ).subquery()
+    db.query(event).filter(
+        event.account_id == account_id,
+        event.payment_date < period_start,
+        ~event.id.in_(select(known.c.id).where(known.c.rank == 1)),
+    ).delete(synchronize_session=False)
     db.query(PayoutCalendarEvent).filter(PayoutCalendarEvent.account_id == account_id, ~PayoutCalendarEvent.figi.in_(held_figis)).delete(synchronize_session=False)
     db.flush()
     return {"positions": supported_positions, "events": events_stored, "failed": failed}

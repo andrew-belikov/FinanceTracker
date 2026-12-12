@@ -6,11 +6,14 @@ from html import escape
 from typing import Any
 
 from financetracker.reporting.formatting import (
+    display_date as _display_date,
+    display_nominal_currency,
     display_delta_pp as _display_delta_pp,
     display_pct_compact as _display_pct_compact,
     display_rub as _display_rub,
     to_decimal as _to_decimal,
 )
+from financetracker.reporting.payload_timeseries import day_result
 from financetracker.reporting.report_charts import build_asset_class_breakdown as _build_asset_class_breakdown
 
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{3,}")
@@ -129,6 +132,46 @@ def _render_fact_stack(
     return secondary_html + f'<div class="{primary_class}">{primary_html}</div>'
 
 
+def _event_label(row: dict[str, Any]) -> str:
+    kind = row.get("event_type")
+    label = {"dividend": "Дивиденды", "coupon": "Купон"}.get(kind, kind or "—")
+    tax = _to_decimal(row.get("tax_amount"))
+    if not _to_decimal(row.get("gross_amount")) and tax:
+        return ("Удержан налог" if tax < 0 else "Возврат налога") + f" ({label.lower()})"
+    return label
+
+
+def _activity_tables(payload: dict[str, Any]) -> tuple[list, list, list]:
+    income_by_asset_rows = [
+        [
+            _render_asset_cell(row.get("ticker"), row.get("name")),
+            _render_muted(row.get("income_kind") or "Доход"),
+            _render_num_cell(display_nominal_currency(row.get("amount"), row.get("currency"))),
+        ]
+        for row in payload["income_by_asset"][:4]
+    ]
+
+    operations_rows = [
+        [
+            _render_nowrap(_display_date(row.get("local_date"))),
+            escape(row.get("operation_group") or "—"),
+            _render_asset_cell(row.get("ticker"), row.get("name")),
+            _render_num_cell(display_nominal_currency(row.get("amount"), row.get("currency"))),
+        ]
+        for row in payload["operations_top"][:10]
+    ]
+    income_rows = [
+        [
+            _render_nowrap(_display_date(row.get("event_date"))),
+            escape(_event_label(row)),
+            _render_asset_cell(row.get("ticker"), row.get("instrument_name")),
+            _render_num_cell(display_nominal_currency(row.get("net_amount"), row.get("currency"))),
+        ]
+        for row in payload["income_events"][:8]
+    ]
+    return income_by_asset_rows, operations_rows, income_rows
+
+
 def _share_text(count: int, total: int) -> str:
     if total <= 0:
         return f"{count} из {total} (0%)"
@@ -137,14 +180,14 @@ def _share_text(count: int, total: int) -> str:
 
 
 def _relevant_day_pnl_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return rows[1:] if len(rows) > 1 else rows
+    return rows[1:]
 
 
 def _classify_day_pnl_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
     relevant_rows = _relevant_day_pnl_rows(rows)
     counts = {"positive": 0, "negative": 0, "neutral": 0}
     for row in relevant_rows:
-        value = _to_decimal(row.get("day_pnl"))
+        value = day_result(row)
         if value > 0:
             counts["positive"] += 1
         elif value < 0:
@@ -171,9 +214,9 @@ def _build_day_count_fact(count: int, total: int) -> tuple[str, str]:
 def _compute_average_day_pnl(rows: list[dict[str, Any]], *, positive: bool) -> Decimal | None:
     relevant_rows = _relevant_day_pnl_rows(rows)
     values = [
-        _to_decimal(row.get("day_pnl"))
+        day_result(row)
         for row in relevant_rows
-        if (_to_decimal(row.get("day_pnl")) > 0 if positive else _to_decimal(row.get("day_pnl")) < 0)
+        if (day_result(row) > 0 if positive else day_result(row) < 0)
     ]
     if not values:
         return None

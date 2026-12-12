@@ -7,6 +7,14 @@ import uuid
 from telegram.error import BadRequest, NetworkError
 
 
+class UncertainDelivery(RuntimeError):
+    """The recipient may have received this part. Never repeat it automatically."""
+
+
+def is_uncertain_delivery(exc: Exception) -> bool:
+    return isinstance(exc, (UncertainDelivery, NetworkError)) and not isinstance(exc, BadRequest)
+
+
 async def send_tracked_notification(
     *,
     db_session,
@@ -42,7 +50,7 @@ async def send_tracked_notification(
             return False
         if delivery_status == "uncertain":
             if reclaim_stale:
-                raise RuntimeError("Notification delivery has an ambiguous outcome")
+                raise UncertainDelivery("Notification delivery has an ambiguous outcome")
             return False
         raise RuntimeError("Notification delivery is owned by another active worker")
 
@@ -50,7 +58,7 @@ async def send_tracked_notification(
         await send()
     except Exception as exc:
         with db_session() as session:
-            if isinstance(exc, NetworkError) and not isinstance(exc, BadRequest):
+            if is_uncertain_delivery(exc):
                 mark_uncertain(
                     session, notification_kind=notification_kind, notification_key=notification_key,
                     chat_id=chat_id, message_type=message_type, attempt_id=attempt_id,

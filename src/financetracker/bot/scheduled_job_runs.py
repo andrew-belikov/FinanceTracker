@@ -7,6 +7,7 @@ the composition facade in :mod:`financetracker.bot.jobs`.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta
 
 
 def claim_scheduled_job_run(
@@ -93,3 +94,17 @@ def finalize_scheduled_job_run(
                 "Scheduled job completion was rejected because the lease owner changed.",
                 {"today": run_date.isoformat(), "job_name": job_name},
             )
+
+
+def schedule_same_day_retry(context, *, callback, run_date, job_name, tz):
+    """Retry at most three times, coalescing failed parts and overlapping runs."""
+    queue = getattr(context, "job_queue", None)
+    if queue is None:
+        return
+    delay = timedelta(minutes=5)
+    name = f"{job_name}:retry:{run_date.isoformat()}"
+    previous = getattr(getattr(context, "job", None), "data", None)
+    count = previous[1] if isinstance(previous, tuple) and len(previous) == 2 and previous[0] == run_date else 0
+    if count >= 3 or (datetime.now(tz) + delay).date() != run_date or queue.get_jobs_by_name(name):
+        return
+    queue.run_once(callback, when=delay, data=(run_date, count + 1), name=name)

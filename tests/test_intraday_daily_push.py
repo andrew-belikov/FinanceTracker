@@ -1,11 +1,10 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import tempfile
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 from matplotlib import dates as mdates
@@ -13,7 +12,9 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from financetracker.bot.charts import build_intraday_daily_push_chart
 from financetracker.bot.intraday_daily_push import build_intraday_daily_push_payload
-from financetracker.bot import jobs
+from sqlalchemy import text
+from telegram.error import BadRequest, TimedOut
+from tests.notification_database import notification_sessions
 from financetracker.bot import intraday_daily_push_job as push_job
 from financetracker.database.intraday import IntradayDay, IntradayPosition, IntradaySnapshot
 
@@ -221,12 +222,23 @@ class IntradayDailyPushTests(unittest.TestCase):
 
 
 class IntradayDailyPushJobTests(unittest.IsolatedAsyncioTestCase):
-    @staticmethod
-    @contextmanager
-    def _session():
-        yield SimpleNamespace(commit=lambda: None)
-
-    async def test_named_digest_is_sent_as_plain_text(self):
+    def setUp(self):
+        self.now = datetime(2026, 9, 16, 19, 10)
+        self.context = SimpleNamespace(bot=SimpleNamespace(id=55))
+        self.sessions = notification_sessions(self)
+        self.enterContext(patch.object(push_job, "db_session", self.sessions))
+        self.enterContext(patch.object(push_job, "TARGET_CHAT_IDS", {101, 102}))
+        self.enterContext(patch.object(push_job, "logger"))
+        self.resolve = self.enterContext(patch.object(push_job, "resolve_reporting_account_id", return_value="account"))
+        self.ready = self.enterContext(patch(
+            "financetracker.bot.daily_report_repository.has_operations_through", return_value=True,
+        ))
+        self.events = self.enterContext(patch(
+            "financetracker.bot.daily_report_repository.get_daily_report_events", return_value=[],
+        ))
+        self.message = self.enterContext(patch.object(push_job, "safe_send_message", new_callable=AsyncMock))
+        self.photo = self.enterContext(patch.object(push_job, "safe_send_photo", new_callable=AsyncMock))
+        self.retry = self.enterContext(patch.object(push_job, "schedule_same_day_retry"))
         day = IntradayDay(
             account_id="account", observed_date=date(2026, 9, 16),
             snapshots=(
@@ -236,78 +248,173 @@ class IntradayDailyPushJobTests(unittest.IsolatedAsyncioTestCase):
             positions=(IntradayPosition("fund", "figi", "TEST", "Фонд *акций*", Decimal("100"), Decimal("110")),),
         )
 
-        async def deliver(**kwargs):
-            await kwargs["send"]()
-            return True
+        self.read = self.enterContext(patch.object(push_job, "get_intraday_day", return_value=day))
 
-        with (
-            patch.object(push_job, "db_session", side_effect=self._session),
-            patch.object(push_job, "claim_scheduled_job_run", return_value=(True, True, "attempt")),
-            patch.object(push_job, "resolve_reporting_account_id", return_value="account"),
-            patch.object(push_job, "get_intraday_day", return_value=day),
-            patch.object(push_job, "_cash_events", return_value=[]),
-            patch.object(push_job, "upsert_intraday_daily_summary"),
-            patch.object(push_job, "build_intraday_daily_push_chart", return_value="unused"),
-            patch.object(push_job, "TARGET_CHAT_IDS", {101}),
-            patch.object(push_job, "send_tracked_notification", side_effect=deliver),
-            patch.object(push_job, "safe_send_message", new_callable=AsyncMock) as send_message,
-            patch.object(push_job, "safe_send_photo", new_callable=AsyncMock),
-            patch.object(push_job, "notification_deliveries_are_complete", return_value=True),
-            patch.object(push_job, "mark_intraday_daily_summary_delivered") as mark_delivered,
-            patch.object(push_job, "finalize_scheduled_job_run") as finalize,
-        ):
-            await push_job._run(SimpleNamespace(bot=object()), "scheduled", datetime(2026, 9, 16, 19, 10))
+    async def run_job(self):
+        await push_job._run(self.context, "scheduled", self.now)
 
-        send_message.assert_awaited_once()
-        self.assertIsNone(send_message.call_args.kwargs["parse_mode"])
-        self.assertIn("Фонд *акций* (TEST) +10 ₽", send_message.call_args.args[2])
-        self.assertEqual(finalize.call_args.kwargs["failed_total"], 0)
-        mark_delivered.assert_called_once()
+    def scalar(self, sql):
+        with self.sessions() as session:
+            return session.scalar(text(sql))
 
-    @unittest.skip("workflow is covered by container rehearsal; pure delivery contracts are tested separately")
+    async def test_named_digest_is_sent_as_plain_text(self):
+        with patch.object(push_job, "TARGET_CHAT_IDS", {101}):
+            await self.run_job()
+        self.message.assert_awaited_once()
+        self.assertIsNone(self.message.call_args.kwargs["parse_mode"])
+        self.assertIn("Фонд *акций* (TEST) +10 ₽", self.message.call_args.args[2])
+        self.assertEqual(self.scalar("SELECT failed_total FROM bot_daily_job_runs"), 0)
+        self.assertIsNotNone(self.scalar("SELECT delivered_at FROM intraday_daily_summaries"))
+
     async def test_job_delivers_text_and_chart_then_marks_summary(self):
-        day = IntradayDay(
-            account_id="account",
-            observed_date=date(2026, 9, 16),
-            snapshots=(
-                IntradaySnapshot(datetime(2026, 9, 16, 10), Decimal("100"), "RUB"),
-                IntradaySnapshot(datetime(2026, 9, 16, 19), Decimal("110"), "RUB"),
-            ),
-            positions=(
-                IntradayPosition("sber", "figi", "SBER", "Sber", Decimal("100"), Decimal("110")),
-            ),
-        )
-        with (
-            patch.object(jobs, "db_session", side_effect=lambda: self._session()),
-            patch.object(jobs, "resolve_reporting_account_id", return_value="account"),
-            patch.object(jobs, "get_intraday_day", return_value=day),
-            patch.object(jobs, "get_net_external_flow_for_period", return_value=0),
-            patch.object(jobs, "get_income_for_period", return_value=(Decimal("0"), Decimal("0"))),
-            patch.object(jobs, "upsert_intraday_daily_summary"),
-            patch.object(jobs, "_claim_scheduled_job_run", return_value=(True, True, "attempt")),
-            patch.object(jobs, "_finalize_scheduled_job_run") as finalize,
-            patch.object(jobs, "TARGET_CHAT_IDS", {101}),
-            patch.object(jobs, "build_intraday_daily_push_chart", return_value="unused"),
-            patch.object(jobs, "_send_tracked_notification", new=AsyncMock(return_value=True)) as tracked,
-            patch.object(jobs, "_all_notification_deliveries_complete", return_value=True),
-            patch.object(jobs, "mark_intraday_daily_summary_delivered") as mark_delivered,
-        ):
-            await jobs._run_intraday_daily_push_job(
-                SimpleNamespace(bot=object()),
-                trigger_source="scheduled",
-                now_local=datetime(2026, 9, 16, 19, 10),
-            )
+        await self.run_job()
+        await self.run_job()
+        self.assertEqual(self.message.await_count, 2)
+        self.assertEqual(self.photo.await_count, 2)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM bot_notification_deliveries WHERE status='sent'"), 4)
+        self.assertIsNotNone(self.scalar("SELECT delivered_at FROM intraday_daily_summaries"))
+        self.assertEqual(self.scalar("SELECT status FROM bot_daily_job_runs"), "completed")
+        self.assertEqual(self.scalar("SELECT sent_total FROM bot_daily_job_runs"), 4)
 
-        self.assertEqual(tracked.await_count, 2)
-        mark_delivered.assert_called_once()
-        finalize.assert_called_once()
-
-    @unittest.skip("weekday gate is covered by is_intraday_capture_window storage tests")
     async def test_job_does_not_run_on_weekend(self):
-        with patch.object(jobs, "_claim_scheduled_job_run") as claim:
-            await jobs._run_intraday_daily_push_job(
-                SimpleNamespace(bot=object()),
-                trigger_source="scheduled",
-                now_local=datetime(2026, 9, 19, 19, 10),
-            )
+        with patch.object(push_job, "claim_scheduled_job_run") as claim:
+            await push_job._run(self.context, "scheduled", datetime(2026, 9, 19, 19, 10))
         claim.assert_not_called()
+
+    async def test_no_outcome_before_operations_are_ready(self):
+        self.ready.return_value = False
+        await self.run_job()
+        self.message.assert_not_awaited()
+        self.photo.assert_not_awaited()
+        self.events.assert_not_called()
+        self.retry.assert_called_once()
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM bot_daily_job_runs"), 0)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM bot_intraday_push_bundles"), 0)
+        self.ready.return_value = True
+        self.events.return_value = [{"kind": "deposit", "amount": Decimal("10")}]
+        await self.run_job()
+        self.assertIn("Изменение: 0,00 ₽", self.message.call_args.args[2])
+
+    async def _reject_part(self, reject_text):
+        texts, charts = [], []
+        async def message(bot, chat, body, **kwargs):
+            texts.append((chat, body))
+            if reject_text and len(texts) == 1:
+                raise BadRequest("rejected")
+
+        async def photo(bot, chat, *, file_path, **kwargs):
+            charts.append((chat, Path(file_path).read_bytes()))
+            if not reject_text and len(charts) == 1:
+                raise BadRequest("rejected")
+
+        self.message.side_effect = message
+        self.photo.side_effect = photo
+        await self.run_job()
+        self.assertIsNone(self.scalar("SELECT delivered_at FROM intraday_daily_summaries"))
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM bot_notification_deliveries WHERE status='sent'"), 3)
+        self.retry.assert_called_once()
+        self.events.return_value = [{"kind": "deposit", "amount": Decimal("10")}]
+        self.context = SimpleNamespace(bot=SimpleNamespace(id=55))
+        await self.run_job()
+        self.read.assert_called_once()
+        self.assertEqual(len(texts), 2 + int(reject_text))
+        self.assertEqual(len(charts), 2 + int(not reject_text))
+        self.assertEqual(len(set(body for _, body in texts)), 1)
+        self.assertEqual(len(set(png for _, png in charts)), 1)
+        self.assertTrue(charts[0][1].startswith(b"\x89PNG"))
+        rejected = texts if reject_text else charts
+        self.assertEqual(rejected[0], rejected[-1])
+        self.assertIsNotNone(self.scalar("SELECT delivered_at FROM intraday_daily_summaries"))
+        self.assertEqual(self.scalar("SELECT COUNT(DISTINCT notification_key) FROM bot_notification_deliveries"), 1)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM bot_notification_deliveries WHERE status='sent'"), 4)
+
+    async def test_retry_uses_the_original_chart_after_late_deposit(self):
+        await self._reject_part(False)
+
+    async def test_retry_uses_the_original_text_after_late_deposit(self):
+        await self._reject_part(True)
+
+    async def test_uncertain_photo_never_causes_retry_or_completion(self):
+        self.photo.side_effect = [TimedOut("timeout"), None]
+        await self.run_job()
+        await self.run_job()
+        self.retry.assert_not_called()
+        self.assertEqual(self.photo.await_count, 2)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM bot_notification_deliveries WHERE status='uncertain'"), 1)
+        self.assertIsNone(self.scalar("SELECT delivered_at FROM intraday_daily_summaries"))
+
+    async def test_legacy_partial_delivery_without_bundle_is_never_mixed(self):
+        with self.sessions.begin() as session:
+            session.execute(text("""
+                INSERT INTO bot_notification_deliveries (notification_kind, notification_key, chat_id, message_type, status)
+                VALUES ('scheduled_job', 'intraday_daily_push:2026-09-16', 101, 'intraday_daily_push_text', 'sent')
+            """))
+        await self.run_job()
+        self.message.assert_not_awaited()
+        self.photo.assert_not_awaited()
+        self.retry.assert_not_called()
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM bot_daily_job_runs"), 0)
+
+    async def test_account_and_bot_must_match_the_frozen_bundle(self):
+        self.photo.side_effect = [BadRequest("rejected"), None]
+        await self.run_job()
+        self.resolve.return_value = "other-account"
+        await self.run_job()
+        self.resolve.return_value = "account"
+        self.context.bot.id = 56
+        await self.run_job()
+        self.assertEqual(self.photo.await_count, 2)
+        self.assertIsNone(self.scalar("SELECT delivered_at FROM intraday_daily_summaries"))
+
+    async def test_retention_and_stale_worker_are_fenced_before_delivery(self):
+        with self.sessions.begin() as session:
+            session.execute(text("""
+                INSERT INTO bot_intraday_push_bundles (report_date) VALUES ('2026-09-09'), ('2026-09-10')
+            """))
+
+        def reclaim(path, **kwargs):
+            with self.sessions.begin() as session:
+                session.execute(text("UPDATE bot_daily_job_runs SET attempt_id='winner'"))
+            Path(path).write_bytes(b"synthetic")
+            return path
+
+        with (
+            patch.object(push_job, "build_intraday_daily_push_chart", side_effect=reclaim),
+            patch.object(push_job.asyncio, "to_thread", side_effect=lambda f, *a, **kw: f(*a, **kw)),
+        ):
+            await self.run_job()
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM bot_intraday_push_bundles"), 1)
+        self.assertEqual(self.scalar("SELECT report_date FROM bot_intraday_push_bundles"), "2026-09-10")
+        self.assertEqual(self.scalar("SELECT attempt_id FROM bot_daily_job_runs"), "winner")
+        self.message.assert_not_awaited()
+        self.photo.assert_not_awaited()
+
+    async def test_startup_waits_for_crashed_lease_then_delivers_only_missing_chart(self):
+        from financetracker.bot import notification_repository
+
+        heartbeat = self.now.replace(tzinfo=timezone.utc)
+        queue = self.context.job_queue = Mock()
+        queue.get_jobs_by_name.return_value = []
+        self.photo.side_effect = [BadRequest("rejected"), None, None]
+        with patch.object(notification_repository, "datetime") as clock:
+            clock.now.return_value = heartbeat
+            # Interrupted before finalization: the lease and accepted parts remain in the database.
+            with patch.object(push_job, "finalize_scheduled_job_run"):
+                await self.run_job()
+            self.assertEqual(self.scalar("SELECT status FROM bot_daily_job_runs"), "started")
+            clock.now.return_value = heartbeat + timedelta(seconds=11)
+            await push_job._run(self.context, "startup_catchup", self.now)
+            queue.run_once.assert_called_once()
+            check = queue.run_once.call_args
+            self.assertEqual(check.kwargs["when"], heartbeat + timedelta(minutes=15, seconds=1))
+            self.context.job = SimpleNamespace(data=check.kwargs["data"])
+            clock.now.return_value = check.kwargs["when"]
+            with patch.object(push_job, "datetime") as local_clock:
+                local_clock.now.return_value = clock.now.return_value
+                await check.args[0](self.context)
+            await push_job._run(self.context, "startup_catchup", self.now)
+            queue.run_once.assert_called_once()
+        self.assertEqual(self.message.await_count, 2)
+        self.assertEqual(self.photo.await_count, 3)
+        self.assertEqual(self.scalar("SELECT status FROM bot_daily_job_runs"), "completed")
+        self.assertIsNotNone(self.scalar("SELECT delivered_at FROM intraday_daily_summaries"))

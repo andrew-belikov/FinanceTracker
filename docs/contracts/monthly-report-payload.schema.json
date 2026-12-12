@@ -294,6 +294,10 @@
         "start_value": { "$ref": "#/$defs/nullableDecimal" },
         "end_value": { "$ref": "#/$defs/nullableDecimal" },
         "current_value": { "$ref": "#/$defs/nullableDecimal" },
+        "valuation_at": { "$ref": "#/$defs/dateTime" },
+        "valuation_net_external_flow": { "$ref": "#/$defs/decimal" },
+        "valuation_pnl_abs": { "$ref": "#/$defs/nullableDecimal" },
+        "valuation_pnl_pct": { "$ref": "#/$defs/nullableDecimal" },
         "period_pnl_abs": { "$ref": "#/$defs/nullableDecimal" },
         "period_pnl_pct": { "$ref": "#/$defs/nullableDecimal" },
         "period_twr_pct": { "$ref": "#/$defs/nullableDecimal" },
@@ -382,6 +386,8 @@
         "net_external_flow": { "$ref": "#/$defs/decimal" },
         "net_cashflow": { "$ref": "#/$defs/decimal" },
         "day_pnl": { "$ref": "#/$defs/decimal" },
+        "valuation_net_external_flow": { "$ref": "#/$defs/decimal" },
+        "valuation_day_pnl": { "$ref": "#/$defs/decimal" },
         "twr_pct": { "$ref": "#/$defs/nullableDecimal" },
         "operation_cashflows_by_currency": {
           "type": "array",
@@ -589,7 +595,10 @@
         {
           "type": "object",
           "required": ["income_kind"],
-          "properties": { "income_kind": { "type": "string" } }
+          "properties": {
+            "income_kind": { "type": "string" },
+            "currency": { "$ref": "#/$defs/currency" }
+          }
         }
       ]
     },
@@ -704,6 +713,11 @@
         "asset_alias_rows_count": { "type": "integer", "minimum": 0 },
         "has_rebalance_targets": { "type": "boolean" },
         "unknown_income_currency_warning": { "type": "boolean" },
+        "excluded_position_currencies": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/currency" },
+          "uniqueItems": true
+        },
         "unsupported_operation_currencies": {
           "type": "array",
           "items": { "$ref": "#/$defs/currency" },

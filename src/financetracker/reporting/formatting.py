@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from typing import Any
 
+from financetracker.domain.cashflows import normalize_operation_currency
 from financetracker.reporting.runtime import fmt_decimal_rub, fmt_pct
 
 
@@ -19,6 +21,15 @@ def display_rub(value: Any, *, precision: int = 0) -> str:
     if value is None:
         return "—"
     return fmt_decimal_rub(value, precision=precision)
+
+
+def display_nominal_currency(value: Any, currency: str | None) -> str:
+    if value is None:
+        return "—"
+    unit = normalize_operation_currency(currency)
+    if unit == "RUB":
+        return display_rub(value, precision=2)
+    return f"{to_decimal(value):.2f} {unit}"
 
 
 def display_pct(value: Any, *, precision: int = 2) -> str:
@@ -49,6 +60,26 @@ def display_date(value: str | None) -> str:
 
 def display_day(value: str | None) -> str:
     return datetime.fromisoformat(value).strftime("%d.%m") if value else "—"
+
+
+def valuation_label(payload: dict) -> str:
+    raw = payload["summary_metrics"].get("valuation_at")
+    if not raw:
+        return "на конец месяца"
+    instant = datetime.fromisoformat(raw)
+    return instant.astimezone(ZoneInfo(payload["meta"]["timezone"])).strftime("на %d.%m.%Y %H:%M:%S %Z")
+
+
+def valuation_summary(payload: dict) -> dict:
+    """Adapt both legacy calendar-only payloads and timestamped results for display."""
+    summary = payload["summary_metrics"]
+    if "valuation_pnl_abs" not in summary:
+        return summary
+    return {
+        **summary,
+        "period_pnl_abs": summary["valuation_pnl_abs"],
+        "period_pnl_pct": summary.get("valuation_pnl_pct"),
+    }
 
 
 def display_timestamp(value: Any) -> str:

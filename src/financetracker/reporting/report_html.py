@@ -13,10 +13,13 @@ from financetracker.reporting.formatting import (
     display_pct_compact as _display_pct_compact,
     display_rub as _display_rub,
     display_timestamp as _display_timestamp,
+    valuation_label,
+    valuation_summary,
 )
 from financetracker.reporting.narrative import build_deterministic_monthly_narrative
 from financetracker.reporting.report_charts import build_monthly_report_charts
 from financetracker.reporting.report_html_parts import (
+    _activity_tables,
     _build_asset_class_summary_rows,
     _build_day_count_fact,
     _build_plan_pace_fact,
@@ -29,7 +32,6 @@ from financetracker.reporting.report_html_parts import (
     _render_fact_group,
     _render_fact_stack,
     _render_image_block,
-    _render_muted,
     _render_nowrap,
     _render_num_cell,
     _render_rows_table,
@@ -53,13 +55,18 @@ def build_monthly_report_html(
     narrative = narrative or build_deterministic_monthly_narrative(payload)
     charts = charts or build_monthly_report_charts(payload)
     meta = payload["meta"]
-    summary = payload["summary_metrics"]
+    summary = valuation_summary(payload)
+    as_of = valuation_label(payload)
     report_title = _resolve_report_title(payload, narrative)
     summary_subline = (
-        f"Результат месяца {_display_rub(summary.get('period_pnl_abs'), precision=0)} "
+        f"Результат {_display_rub(summary.get('period_pnl_abs'), precision=0)} "
         f"• TWR {_display_pct(summary.get('period_twr_pct'), precision=2)} "
-        f"• Пополнения {_display_rub(summary.get('deposits'), precision=0)}"
+        f"• Чистый поток за месяц {_display_rub(summary.get('net_external_flow'), precision=0)}"
     )
+    if summary.get("period_pnl_abs") is None:
+        summary_subline += " • Для результата не хватает оценок"
+    excluded = payload["data_quality"].get("excluded_position_currencies") or []
+    excluded_note = f" • В разбивке нет позиций без курса ({', '.join(excluded)})" if excluded else ""
 
     daily_rows = payload.get("timeseries_daily") or []
     peak_row = max(daily_rows, key=lambda row: _to_decimal(row.get("portfolio_value"))) if daily_rows else None
@@ -154,33 +161,7 @@ def build_monthly_report_html(
         for row in payload["realized_by_asset"]
         if _to_decimal(row.get("amount")) < 0
     ][:4]
-    income_by_asset_rows = [
-        [
-            _render_asset_cell(row.get("ticker"), row.get("name")),
-            _render_muted(row.get("income_kind") or "Доход"),
-            _render_num_cell(_display_rub(row.get("amount"), precision=2)),
-        ]
-        for row in payload["income_by_asset"][:4]
-    ]
-
-    operations_rows = [
-        [
-            _render_nowrap(_display_date(row.get("local_date"))),
-            escape(row.get("operation_group") or "—"),
-            _render_asset_cell(row.get("ticker"), row.get("name")),
-            _render_num_cell(_display_rub(row.get("amount"), precision=0)),
-        ]
-        for row in payload["operations_top"][:10]
-    ]
-    income_rows = [
-        [
-            _render_nowrap(_display_date(row.get("event_date"))),
-            escape(row.get("event_type") or "—"),
-            _render_asset_cell(row.get("ticker"), row.get("instrument_name")),
-            _render_num_cell(_display_rub(row.get("net_amount"), precision=2)),
-        ]
-        for row in payload["income_events"][:8]
-    ]
+    income_by_asset_rows, operations_rows, income_rows = _activity_tables(payload)
     quality_rows = [
         ["Расхождение снапшота", _render_num_cell(_display_rub(summary.get("reconciliation_gap_abs"), precision=0))],
         ["Неизвестные группы операций", _render_num_cell(str(payload["data_quality"].get("unknown_operation_group_count", 0)))],
@@ -231,9 +212,10 @@ def build_monthly_report_html(
             ],
         ),
         (
-            "Денежный поток",
+            "Денежный поток за месяц",
             [
                 ("Пополнения", _render_fact_stack(_display_rub(summary.get("deposits"), precision=0))),
+                ("Выводы", _render_fact_stack(_display_rub(summary.get("withdrawals"), precision=0))),
                 ("Купоны и дивиденды", _render_fact_stack(_display_rub(summary.get("income_net"), precision=2))),
                 ("Налоговый вычет ИИС", _render_fact_stack(_display_rub(summary.get("iis_tax_deduction_income"), precision=2))),
                 ("Доходы всего", _render_fact_stack(_display_rub(summary.get("total_income_net"), precision=2))),
@@ -892,7 +874,7 @@ def build_monthly_report_html(
       <div class="subtle">Период: {_display_date(meta['period_start'])} — {_display_date(meta['period_end'])} • Сформировано: {escape(_display_timestamp(meta['generated_at_utc']))}</div>
     </div>
     <div class="cover-hero">
-      <div class="cover-eyebrow">Стоимость портфеля на конец периода</div>
+      <div class="cover-eyebrow">Стоимость портфеля {escape(as_of)}</div>
       <div class="hero-value">{escape(_display_rub(summary.get('current_value'), precision=0))}</div>
       <div class="hero-summary-line">{escape(summary_subline)}</div>
     </div>
@@ -921,7 +903,7 @@ def build_monthly_report_html(
 
   <section class="page page--structure">
     <h2>Структура портфеля</h2>
-    <p class="page-subtitle">Срез на конец месяца</p>
+    <p class="page-subtitle">Срез {escape(as_of if daily_rows[-1]["date"] != meta["period_end"] else "на конец месяца")}{escape(excluded_note)}</p>
     <div class="structure-top">
       <div class="structure-visual">
         {_render_visual_chart(

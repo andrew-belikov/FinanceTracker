@@ -65,7 +65,7 @@ class CsvSafetyTests(unittest.TestCase):
             dataset,
             "build_dataset_export",
             return_value=(exported, [], [], [operation], []),
-        ), patch.object(dataset, "build_dataset_readme", return_value="synthetic"):
+        ), patch.object(dataset, "db_session"), patch.object(dataset, "build_dataset_readme", return_value="synthetic"):
             archive_path, _ = dataset.create_dataset_archive()
         try:
             with zipfile.ZipFile(archive_path) as archive:
@@ -93,7 +93,7 @@ class CsvSafetyTests(unittest.TestCase):
                 dataset,
                 "build_dataset_export",
                 return_value=(exported, [], [], [], []),
-            ), patch.object(dataset, "build_dataset_readme", return_value="synthetic"), patch.object(
+            ), patch.object(dataset, "db_session"), patch.object(dataset, "build_dataset_readme", return_value="synthetic"), patch.object(
                 dataset.tempfile,
                 "NamedTemporaryFile",
                 side_effect=create_archive_temp,

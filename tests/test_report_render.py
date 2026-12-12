@@ -10,7 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 
-from financetracker.reporting import report_render  # noqa: E402
+from financetracker.reporting import report_render, report_charts  # noqa: E402
 from financetracker.reporting.report_charts import build_monthly_report_charts  # noqa: E402
 from financetracker.reporting.report_html import build_monthly_report_html  # noqa: E402
 from financetracker.reporting.formatting import display_delta_pp  # noqa: E402
@@ -22,6 +22,24 @@ def build_sample_payload():
 
 
 class ReportRenderTests(unittest.TestCase):
+    def test_chart_annotations_exclude_only_the_synthetic_baseline(self):
+        for changes, best, worst in [
+            ((-2, -5), 2, 3), ((2, 5), 3, 2), ((0, 0), 2, 2), ((-1, 0), 3, 2),
+        ]:
+            rows = [
+                {"date": f"2026-04-0{day}", "portfolio_value": str(100 + sum(changes[:day - 1])), "day_pnl": str(pnl)}
+                for day, pnl in enumerate((0, *changes), 1)
+            ]
+            with self.subTest(changes=changes), mock.patch.object(report_charts, "_chart_to_data_uri", side_effect=lambda fig: fig):
+                fig = report_charts._build_performance_chart({"timeseries_daily": rows})
+                self.addCleanup(report_charts.plt.close, fig)
+                annotations = [(text.xy[0].day, text.get_text()) for text in fig.axes[1].texts]
+                self.assertEqual(annotations, [
+                    (best, f"Лучший день {changes[best-2]} ₽"),
+                    (worst, f"Худший день {changes[worst-2]} ₽"),
+                ])
+        self.assertIsNone(report_charts._build_performance_chart({"timeseries_daily": rows[:1]}))
+
     def test_chart_owner_keeps_renderer_compatibility_facade(self):
         self.assertIs(report_render.build_monthly_report_charts, build_monthly_report_charts)
         self.assertEqual(

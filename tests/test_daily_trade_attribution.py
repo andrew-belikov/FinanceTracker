@@ -1,6 +1,9 @@
 from decimal import Decimal
 import unittest
-from unittest.mock import Mock
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from financetracker.database.models import Operation, PayoutCalendarEvent
 from datetime import date, datetime, timezone
 
 from financetracker.domain.daily_change import calculate_daily_change
@@ -103,6 +106,14 @@ class DailyTradeAttributionTests(unittest.TestCase):
         self.assertEqual(result['components']['prices'], 0)
         self.assertEqual(result['components']['other'], 11)
 
+    def test_currency_switch_cannot_be_attributed_to_price(self):
+        from financetracker.domain.daily_change import pair_positions
+        first = dict(figi="fund", quantity=10, position_value=100, currency="USD")
+        last = dict(first, position_value=10000, currency="RUB")
+        result = calculate_daily_change(opening=10000, closing=10000, positions=pair_positions([first], [last]))
+        self.assertEqual(result["components"]["prices"], 0)
+        self.assertTrue(result["incomplete_attribution"])
+
     def test_nontrading_quantity_change_remains_unexplained(self):
         result=calculate_daily_change(opening=1000, closing=1011, positions=[holding()])
         self.assertEqual(result['components']['prices'], 0)
@@ -111,15 +122,26 @@ class DailyTradeAttributionTests(unittest.TestCase):
 
 class TradeRepositoryTests(unittest.TestCase):
     def test_executed_units_prices_and_nkd_are_preserved_without_fee_duplication(self):
-        session=Mock()
-        session.execute.return_value.mappings.return_value.all.return_value=[
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Operation.__table__.create(engine)
+        PayoutCalendarEvent.__table__.create(engine)
+        session = Session(engine)
+        self.addCleanup(session.close)
+        rows = [
             dict(figi='synthetic-bond', name='Тестовая облигация', operation_type='OPERATION_TYPE_BUY',
                  amount=D('-220'), currency='RUB', cashflow_category=None, quantity=5, quantity_done=2,
                  price=D('100'), accrued_int=D('20'), instrument_type='bond'),
             dict(figi='synthetic-bond', name='Тестовая облигация', operation_type='OPERATION_TYPE_SELL',
                  amount=D('111'), currency='RUB', cashflow_category=None, quantity=1, quantity_done=None,
                  price=D('101'), accrued_int=D('10'), instrument_type='bond')]
-        session.query.return_value.filter.return_value.order_by.return_value.all.return_value=[]
+        for i, row in enumerate([*rows, rows[0]]):
+            session.add(Operation(
+                operation_id=str(i), account_id="synthetic-account",
+                date=datetime(2026, 2, 10, 10, i, tzinfo=timezone.utc),
+                state="OPERATION_STATE_EXECUTED" if i < 2 else "OPERATION_STATE_CANCELED", **row,
+            ))
+        session.flush()
         events=get_daily_report_events(session,'synthetic-account',date(2026,2,10),'RUB',
                                        start=datetime(2026,2,10,tzinfo=timezone.utc),end=datetime(2026,2,11,tzinfo=timezone.utc))
         self.assertEqual(events[0]['quantity_delta'], 2)
@@ -128,5 +150,3 @@ class TradeRepositoryTests(unittest.TestCase):
         self.assertEqual(events[0]['amount'], -220)
         self.assertEqual(events[0]['unit_price'], 100)
         self.assertEqual(len(events), 2)
-        query=session.execute.call_args.args[0]
-        self.assertIn('JOIN operations o ON o.id = d.id',str(query))

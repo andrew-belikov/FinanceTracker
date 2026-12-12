@@ -2,9 +2,9 @@ import unittest
 from datetime import date
 from decimal import Decimal
 
-from financetracker.bot.services import (
+from financetracker.bot.summary_service import build_help_text
+from financetracker.bot.rebalance_service import (
     _build_rebalance_diff_lines,
-    build_help_text,
     format_human_date_ru,
 )
 from financetracker.domain.rebalance import (

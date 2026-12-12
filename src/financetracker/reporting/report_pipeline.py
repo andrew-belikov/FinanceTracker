@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from financetracker.common.logging_setup import get_logger
 from financetracker.reporting.report_ai import (
@@ -16,40 +14,22 @@ from financetracker.reporting.report_ai import (
     build_monthly_report_narrative,
 )
 from financetracker.reporting.report_payload import create_monthly_report_payload
+from financetracker.reporting.report_period import (
+    ReportRequestError as ReportRequestError,
+    resolve_monthly_report_period as resolve_monthly_report_period,
+    resolve_request_period,
+)
 from financetracker.reporting.report_render import build_monthly_report_artifact
+from financetracker.reporting.runtime import TZ_NAME
 
 
 REPORT_SCHEMA_VERSION = "monthly_report_service.v1"
 REPORT_ARTIFACT_SCHEMA_VERSION = "monthly_report_artifact.v1"
 REPORT_PDF_ENGINE = os.getenv("REPORT_PDF_ENGINE", "weasyprint").strip() or "weasyprint"
-TZ_NAME = os.getenv("TIMEZONE", "Europe/Moscow").strip() or "Europe/Moscow"
-TZ = ZoneInfo(TZ_NAME)
 REPORT_DEBUG_SAVE_HTML = os.getenv("REPORT_DEBUG_SAVE_HTML", "false").strip().lower() in {"1", "true", "yes", "on"}
 REPORT_DEBUG_SAVE_PAYLOAD = os.getenv("REPORT_DEBUG_SAVE_PAYLOAD", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 logger = get_logger(__name__)
-
-
-class ReportRequestError(ValueError):
-    pass
-
-
-def resolve_monthly_report_period(
-    *,
-    year: int | None = None,
-    month: int | None = None,
-    now: datetime | None = None,
-) -> tuple[int, int]:
-    current = now.astimezone(TZ) if now is not None else datetime.now(TZ)
-    resolved_year = year if year is not None else current.year
-    resolved_month = month if month is not None else current.month
-
-    if resolved_year < 1900 or resolved_year > 2100:
-        raise ReportRequestError("Поле year должно быть в диапазоне 1900..2100.")
-    if resolved_month < 1 or resolved_month > 12:
-        raise ReportRequestError("Поле month должно быть в диапазоне 1..12.")
-
-    return resolved_year, resolved_month
 
 
 def build_report_health_payload() -> dict:
@@ -73,18 +53,7 @@ def build_report_health_payload() -> dict:
 
 def build_monthly_pdf_stub_response(payload: dict[str, object] | None) -> dict:
     request_payload = payload or {}
-    year = request_payload.get("year")
-    month = request_payload.get("month")
-
-    if year is not None and not isinstance(year, int):
-        raise ReportRequestError("Поле year должно быть целым числом.")
-    if month is not None and not isinstance(month, int):
-        raise ReportRequestError("Поле month должно быть целым числом.")
-
-    resolved_year, resolved_month = resolve_monthly_report_period(
-        year=year,
-        month=month,
-    )
+    resolved_year, resolved_month = resolve_request_period(request_payload)
     period = f"{resolved_year}-{resolved_month:02d}"
     logger.info(
         "report_pipeline_monthly_stub_requested",
@@ -112,18 +81,7 @@ def build_monthly_report_artifact_for_request(
     pdf_renderer=None,
 ) -> dict:
     request_payload = payload or {}
-    year = request_payload.get("year")
-    month = request_payload.get("month")
-
-    if year is not None and not isinstance(year, int):
-        raise ReportRequestError("Поле year должно быть целым числом.")
-    if month is not None and not isinstance(month, int):
-        raise ReportRequestError("Поле month должно быть целым числом.")
-
-    resolved_year, resolved_month = resolve_monthly_report_period(
-        year=year,
-        month=month,
-    )
+    resolved_year, resolved_month = resolve_request_period(request_payload)
     report_payload = create_monthly_report_payload(
         year=resolved_year,
         month=resolved_month,

@@ -14,6 +14,7 @@ iis_tracker: ежедневные снапшоты портфеля + синхр
 """
 
 import os
+from functools import partial
 from datetime import datetime, timezone, date
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -29,6 +30,7 @@ from financetracker.config.database import read_database_settings
 from financetracker.config.tracker import read_tracker_http_settings
 from financetracker.database.base import Base
 from financetracker.database import models as database_models
+from financetracker.database.operation_sync import due_for_reconciliation, mark_operations_synced
 from financetracker.database.session import create_session_factory
 from financetracker.tracker.http_session import build_http_session
 from financetracker.tracker.payout_calendar_sync import (
@@ -220,13 +222,7 @@ def api_get_operations_by_cursor(account_id: str, opened_iso: Optional[str]):
 
 # ============ ЛОГИКА СЕРВИСА ============
 
-def parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except Exception:
-        return None
+parse_iso_dt = _operations_sync._parse_iso_dt
 
 
 def local_today() -> date:
@@ -272,6 +268,7 @@ def _sync_operations(db, account_id: str, from_date: Optional[str], *, affected_
         local_tz=LOCAL_TZ,
         logger=logger,
         affected_income_keys=affected_income_keys,
+        notify_from=utc_now() - _operations_sync.INCREMENTAL_OVERLAP,
     )
 
 
@@ -293,14 +290,22 @@ def sync_operations(account_id: str, from_date: Optional[str]) -> dict:
 
 
 def sync_operations_for_account(db, acc_data: dict):
-    return _operations_sync.sync_operations_for_account(
+    account_id = str(acc_data["id"])
+    through = utc_now()
+    reconcile = due_for_reconciliation(db, account_id, through)
+    # Keep subsecond precision: the snapshot may be newer than the whole second.
+    to_iso = through.isoformat().replace("+00:00", "Z")
+    _operations_sync.sync_operations_for_account(
         db,
         acc_data,
-        operation_pages=_iter_operation_pages,
+        operation_pages=partial(_iter_operation_pages, to_iso=to_iso),
+        through=through,
+        reconcile=reconcile,
         dt_to_iso_z=dt_to_iso_z,
         local_tz=LOCAL_TZ,
         logger=logger,
     )
+    mark_operations_synced(db, account_id, through, reconciled=reconcile)
 
 
 ensure_instrument = _snapshot_sync.ensure_instrument

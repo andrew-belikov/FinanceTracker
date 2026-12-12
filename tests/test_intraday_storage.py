@@ -2,6 +2,8 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import unittest
 from unittest.mock import Mock
+
+from sqlalchemy import event
 from zoneinfo import ZoneInfo
 
 from financetracker.database.base import Base
@@ -114,6 +116,91 @@ class IntradayStorageTests(unittest.TestCase):
             self.assertEqual(session.query(IntradayPortfolioSnapshot).count(), 0)
             self.assertEqual(session.query(IntradayPortfolioPosition).count(), 0)
             self.assertEqual(session.query(IntradayDailySummary).count(), 1)
+
+    def test_malformed_first_or_repeat_does_not_change_any_observation(self):
+        valid = self._portfolio(125)
+        empty = {"totalAmountPortfolio": {"units": "0"}, "positions": []}
+        bad_responses = [
+            None, {}, {"positions": []}, {"totalAmountPortfolio": {"units": "125"}},
+            *[dict(valid, totalAmountPortfolio=value) for value in (
+                None, {}, "125", {"currency": "rub"}, {"units": "bad"}, {"units": True},
+                {"units": "1", "nano": -2}, {"nano": 10**9}, {"units": 1.1},
+                {"units": "125", "currency": "USD"}, {"units": "125", "currency": ""},
+            )],
+            *[dict(valid, positions=value) for value in (
+                None, {}, [None], [{}], [dict(valid["positions"][0], quantity={})],
+                [valid["positions"][0], dict(valid["positions"][0], currentPrice={"units": "?"})],
+            )],
+        ]
+        for data in bad_responses:
+            for answers in ([data], [empty, data]):
+                with self.subTest(data=data, calls=len(answers)), self.session_factory() as session:
+                    self._take_snapshot(session, "account-1", self.observed_date)
+                    original = session.query(PortfolioPosition).one()
+                    with self.assertRaises(ValueError):
+                        self._take_snapshot(session, "account-1", self.observed_date, portfolio=Mock(side_effect=answers))
+                    # No transaction rollback here: invalid data must be rejected before ORM mutation.
+                    self.assertIs(session.query(PortfolioPosition).one(), original)
+                    self.assertEqual(original.position_value, Decimal("100"))
+                    self.assertEqual(session.query(PortfolioSnapshot).one().total_value, Decimal("100"))
+                    self.assertEqual(session.query(IntradayPortfolioSnapshot).count(), 1)
+                    self.assertEqual(session.query(IntradayPortfolioPosition).count(), 1)
+
+    def test_position_currency_and_weight_use_quote_not_total(self):
+        portfolio = self._portfolio(10000)
+        portfolio["totalAmountPortfolio"]["currency"] = "rub"
+        portfolio["positions"] = [
+            {"figi": figi, "currentPrice": {"units": "11", **currency}, "quantity": {"units": "10"}}
+            for figi, currency in (("A", {"currency": "usd"}), ("B", {}), ("C", {"currency": "rub"}))
+        ]
+        with self.session_factory() as session:
+            self._take_snapshot(session, "account-1", self.observed_date, portfolio=Mock(return_value=portfolio))
+            self.assertEqual(session.query(PortfolioSnapshot).one().currency, "RUB")
+            for model in (PortfolioPosition, IntradayPortfolioPosition):
+                rows = session.query(model).order_by(model.figi).all()
+                self.assertEqual([row.currency for row in rows], ["USD", "UNKNOWN", "RUB"])
+                self.assertEqual([row.weight_pct for row in rows], [None, None, Decimal("1.1")])
+                self.assertEqual([row.position_value for row in rows], [Decimal("110")] * 3)
+
+    def test_missing_optional_quotes_or_incompatible_nkd_preserve_the_portfolio_total(self):
+        portfolio = self._portfolio(10000)
+        portfolio.update(expectedYield={}, totalAmountBonds={})
+        portfolio["positions"] = [
+            {"figi": figi, "quantity": {"units": "1"}, **fields}
+            for figi, fields in (
+                ("A", {"currentPrice": {}, "currentNkd": {}, "expectedYield": {}}),
+                ("B", {}),
+                ("C", {"currentPrice": {"units": "1", "currency": "usd"},
+                       "currentNkd": {"units": "2", "currency": "rub"}}),
+                ("D", {"currentPrice": {"units": "0", "currency": "rub"},
+                       "currentNkd": {"units": "0", "currency": "rub"}}),
+            )
+        ]
+        with self.session_factory() as session:
+            self._take_snapshot(session, "account-1", self.observed_date, portfolio=Mock(return_value=portfolio))
+            self.assertEqual(session.query(PortfolioSnapshot).one().total_value, 10000)
+            for model in (PortfolioPosition, IntradayPortfolioPosition):
+                rows = session.query(model).order_by(model.figi).all()
+                self.assertEqual([row.position_value for row in rows], [None, None, 1, 0])
+                self.assertEqual([row.current_nkd for row in rows], [None, None, None, 0])
+                self.assertIn('"currentNkd"', rows[2].raw_payload_json)
+                self.assertEqual([row.currency for row in rows], ["UNKNOWN", "UNKNOWN", "USD", "RUB"])
+
+    def test_position_lookups_are_batched(self):
+        counts = []
+        event.listen(self.engine, "before_cursor_execute",
+                     lambda *args: counts.append(args[2].startswith("SELECT")))
+        for count in (10, 100):
+            with self.session_factory() as session:
+                portfolio = self._portfolio(count)
+                portfolio["positions"] = [
+                    dict(portfolio["positions"][0], figi=str(i), instrument_uid=str(i), asset_uid=None)
+                    for i in range(count)
+                ]
+                counts.clear()
+                self._take_snapshot(session, "account-1", self.observed_date, portfolio=Mock(return_value=portfolio))
+                self.assertLessEqual(sum(counts), 6)
+                self.assertEqual(session.query(PortfolioPosition).count(), count)
 
     def test_empty_zero_snapshot_is_rechecked_before_writing(self):
         empty = {"totalAmountPortfolio": {"units": "0"}, "positions": []}

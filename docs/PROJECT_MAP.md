@@ -78,7 +78,7 @@
 | Read repositories | `portfolio_repository.py`, `operations_repository.py`, `financials_repository.py`, `payout_repository.py`, `dataset_repository.py`, `reporting_account.py` | Тематические SQL read models и account resolution |
 | Write/delivery repositories | `rebalance_repository.py`, `notification_repository.py`, `scheduled_job_runs.py` | Target weights, notification state, leases и job ledger |
 | Scheduling | `scheduled_jobs.py`, `notification_jobs.py`, `notification_delivery.py`, `polling_watchdog.py` | Плановые задачи, catch-up, tracked delivery, weekday intraday push и polling recovery |
-| Presentation | `today_templates.py`, `week_templates.py`, `month_templates.py`, `payout_calendar.py`, `intraday_daily_push.py`, `charts.py` | Text/chart rendering без владения persistence |
+| Presentation | `today_report.py`, `money.py`, `week_templates.py`, `month_templates.py`, `payout_calendar.py`, `intraday_daily_push.py`, `charts.py` | Text/chart rendering без владения persistence |
 | Exports/integration | `dataset.py`, `report_client.py`, `proxy_smoke.py` | Dataset archive, reporter HTTP client и Telegram route probe |
 | Compatibility surfaces | `queries.py`, `services.py`, `jobs.py` | Стабильные import surfaces; новая логика размещается у тематического owner |
 

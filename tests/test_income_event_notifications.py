@@ -9,6 +9,7 @@ class IncomeEventNotificationRenderingTests(unittest.TestCase):
         text = bot_jobs.build_income_event_notification_text(
             {
                 "event_type": "coupon",
+                "currency": "RUB",
                 "net_amount": Decimal("638.82"),
                 "net_yield_pct": Decimal("5.123455"),
                 "coupon_period_days": 182,
@@ -23,6 +24,7 @@ class IncomeEventNotificationRenderingTests(unittest.TestCase):
         coupon_text = bot_jobs.build_income_event_notification_text(
             {
                 "event_type": "coupon",
+                "currency": "RUB",
                 "net_amount": Decimal("100"),
                 "net_yield_pct": Decimal("2"),
                 "coupon_period_days": None,
@@ -32,6 +34,7 @@ class IncomeEventNotificationRenderingTests(unittest.TestCase):
         dividend_text = bot_jobs.build_income_event_notification_text(
             {
                 "event_type": "dividend",
+                "currency": "RUB",
                 "net_amount": Decimal("100"),
                 "net_yield_pct": Decimal("2"),
                 "coupon_period_days": 90,
@@ -41,3 +44,12 @@ class IncomeEventNotificationRenderingTests(unittest.TestCase):
 
         self.assertNotIn("годовых", coupon_text)
         self.assertNotIn("годовых", dividend_text)
+
+    def test_dividend_keeps_nominal_currency_without_assuming_rubles(self):
+        for currency, label in ((" usd ", "USD"), ("RUB", "₽"), (None, "UNKNOWN"), ("", "UNKNOWN")):
+            with self.subTest(currency=currency):
+                text = bot_jobs.build_income_event_notification_text({
+                    "event_type": "dividend", "currency": currency,
+                    "net_amount": Decimal("10"), "net_yield_pct": Decimal("2"), "instrument_name": "Акция",
+                })
+                self.assertIn(f"+10 {label} (2 %)", text)

@@ -68,14 +68,35 @@ class WidgetDeliveryTests(unittest.IsolatedAsyncioTestCase):
             "chat_id": 1, "message_id": 6, "chat_data": "newer",
         })
 
-    async def test_keeps_flat_state_compatible_with_previous_image(self):
+    async def test_unowned_flat_state_is_archived_without_edit_delete_or_resend(self):
         original = {"1": [5, today_widget._digest("old")]}
         self.state_path.write_text(json.dumps(original))
-        self.assertEqual(await today_widget._load_state(self.bot), original)
-        self.bot.do_api_request.assert_not_awaited()
-        self.bot.do_api_request.return_value = {"message_id": 6}
-        await today_widget.send_today_widget(self.context, 1)
-        self.assertEqual(json.loads(self.state_path.read_text()), {"1": [6, today_widget._digest("new")]})
+        self.bot.do_api_request.side_effect = [
+            {"type": "private", "pinned_message": {**self.message, "from": {"id": 2}}},
+            {"message_id": 6},
+        ]
+        with patch.object(today_widget, "TARGET_CHAT_IDS", (1,)):
+            await today_widget.refresh_today_widgets(self.context)
+            self.assertEqual(await today_widget._load_state(self.bot), {})
+            self.bot.do_api_request.assert_awaited_once_with("getChat", {"chat_id": 1})
+            await today_widget.send_today_widget(self.context, 1)
+        self.bot.delete_message.assert_not_awaited()
+        self.bot.unpin_chat_message.assert_not_awaited()
+        backup, = self.state_path.parent.glob("*.legacy")
+        self.assertEqual(json.loads(backup.read_text()), original)
+        self.assertEqual(json.loads(self.state_path.read_text()), {
+            "bot_id": 99, "messages": {"1": [6, today_widget._digest("new")]},
+        })
+
+    async def test_flat_state_can_recover_a_verified_pin_after_restart(self):
+        original = {"1": [5, today_widget._digest("old")]}
+        self.state_path.write_text(json.dumps(original))
+        self.bot.do_api_request.return_value = {"type": "private", "pinned_message": self.message}
+        with patch.object(today_widget, "TARGET_CHAT_IDS", (1,)):
+            self.assertEqual(await today_widget._load_state(self.bot), original)
+            self.assertEqual(await today_widget._load_state(self.bot), original)
+        self.bot.do_api_request.assert_awaited_once_with("getChat", {"chat_id": 1})
+        self.bot.unpin_chat_message.assert_awaited_once_with(1, 5)
 
     async def test_failed_send_keeps_the_previous_widget(self):
         original = {"1": [5, today_widget._digest("old")]}
@@ -151,6 +172,13 @@ class WidgetViewTests(unittest.TestCase):
                 patch.object(today_widget_view, "load_today_inputs", return_value=(day, events)),
             ):
                 data = json.loads(today_widget_view.build_today_widget_data())
+                with patch.object(today_widget_view, "load_today_inputs", return_value=(day, None)):
+                    pending = json.loads(today_widget_view.build_today_widget_data())
+                self.assertEqual(pending["value"], data["value"])
+                self.assertEqual(pending["line"], data["line"])
+                self.assertIn("Операции", pending["notice"])
+                self.assertNotIn("change", pending)
+                self.assertNotIn("parts", pending)
         engine.dispose()
 
         self.assertEqual(data["value"], "1 150,00 ₽")

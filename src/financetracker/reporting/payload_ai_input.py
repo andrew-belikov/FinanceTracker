@@ -7,6 +7,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
+from financetracker.reporting.formatting import (
+    display_nominal_currency as _display_nominal_currency,
+    display_rub as _display_rub,
+    to_decimal as _to_decimal,
+    valuation_label,
+    valuation_summary,
+)
 from financetracker.reporting.runtime import decimal_to_str, fmt_decimal_rub, fmt_pct
 
 
@@ -28,30 +35,11 @@ def _format_display_day(raw_value: str | None) -> str | None:
     return datetime.fromisoformat(raw_value).strftime("%d.%m")
 
 
-def _to_decimal(value: Any) -> Decimal:
-    if value in (None, ""):
-        return Decimal("0")
-    return Decimal(str(value))
-
-
-def _display_rub(value: Any, *, precision: int = 0) -> str:
-    if value is None:
-        return "—"
-    return fmt_decimal_rub(value, precision=precision)
-
-
-def _display_nominal_currency(value: Any, currency: str) -> str:
-    normalized_currency = (currency or "UNKNOWN").strip().upper() or "UNKNOWN"
-    if normalized_currency == "RUB":
-        return fmt_decimal_rub(value, precision=2)
-    return f"{_to_decimal(value):.2f} {normalized_currency}"
-
-
 def _build_overview_facts(payload: dict[str, Any]) -> dict[str, Any]:
-    summary = payload["summary_metrics"]
+    summary = valuation_summary(payload)
     highlights = []
     highlights.append(
-        f"Стоимость на конец месяца: {fmt_decimal_rub(summary.get('current_value'), precision=0)}."
+        f"Стоимость {valuation_label(payload)}: {fmt_decimal_rub(summary.get('current_value'), precision=0)}."
     )
     if summary.get("period_pnl_abs") is not None:
         highlights.append(
@@ -59,7 +47,7 @@ def _build_overview_facts(payload: dict[str, Any]) -> dict[str, Any]:
             f"({fmt_pct(float(_to_decimal(summary.get('period_pnl_pct'))), precision=2) if summary.get('period_pnl_pct') is not None else '—'})."
         )
     highlights.append(
-        f"Внешний поток: {fmt_decimal_rub(summary.get('net_external_flow'), precision=0)}; "
+        f"Внешний поток за месяц: {fmt_decimal_rub(summary.get('net_external_flow'), precision=0)}; "
         f"пополнения {fmt_decimal_rub(summary.get('deposits'), precision=0)}, "
         f"выводы {fmt_decimal_rub(summary.get('withdrawals'), precision=0)}."
     )
@@ -76,6 +64,7 @@ def _build_overview_facts(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "current_value": _display_rub(summary.get("current_value"), precision=0),
+        "valuation_date": valuation_label(payload),
         "period_pnl_abs": _display_rub(summary.get("period_pnl_abs"), precision=0),
         "period_pnl_pct": fmt_pct(float(_to_decimal(summary.get("period_pnl_pct"))), precision=2)
         if summary.get("period_pnl_pct") is not None
@@ -116,11 +105,12 @@ def _build_performance_facts(payload: dict[str, Any]) -> dict[str, Any]:
         peak = {}
         trough = {}
 
-    summary = payload["summary_metrics"]
+    summary = valuation_summary(payload)
     return {
         "period_twr_pct": fmt_pct(float(_to_decimal(summary.get("period_twr_pct"))), precision=2)
         if summary.get("period_twr_pct") is not None
         else "—",
+        "valuation_date": valuation_label(payload),
         "period_pnl_abs": _display_rub(summary.get("period_pnl_abs"), precision=0),
         "period_pnl_pct": fmt_pct(float(_to_decimal(summary.get("period_pnl_pct"))), precision=2)
         if summary.get("period_pnl_pct") is not None
@@ -245,7 +235,7 @@ def _build_contribution_facts(payload: dict[str, Any]) -> dict[str, Any]:
                 "ticker": row.get("ticker") or "",
                 "name": row.get("name"),
                 "income_kind": row.get("income_kind"),
-                "amount": fmt_decimal_rub(row.get("amount"), precision=2),
+                "amount": _display_nominal_currency(row.get("amount"), row.get("currency")),
             }
             for row in payload["income_by_asset"][:DEFAULT_AI_TOP_LIMIT]
         ],
@@ -269,7 +259,7 @@ def _build_contribution_facts(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_cashflow_facts(payload: dict[str, Any]) -> dict[str, Any]:
-    summary = payload["summary_metrics"]
+    summary = valuation_summary(payload)
     income_by_currency = payload.get("income_by_currency") or []
     return {
         "deposits": _display_rub(summary.get("deposits"), precision=0),
@@ -308,7 +298,7 @@ def _build_cashflow_facts(payload: dict[str, Any]) -> dict[str, Any]:
                 "operation_group": row.get("operation_group"),
                 "ticker": row.get("ticker") or "",
                 "name": row.get("name"),
-                "amount": fmt_decimal_rub(row.get("amount"), precision=0),
+                "amount": _display_nominal_currency(row.get("amount"), row.get("currency")),
             }
             for row in payload["operations_top"][:DEFAULT_AI_TOP_LIMIT]
         ],
@@ -325,6 +315,7 @@ def _build_quality_facts(payload: dict[str, Any]) -> dict[str, Any]:
         "asset_alias_rows_count": quality.get("asset_alias_rows_count"),
         "has_full_history_from_zero": quality.get("has_full_history_from_zero"),
         "income_events_available": quality.get("income_events_available"),
+        "excluded_position_currencies": quality.get("excluded_position_currencies", []),
         "has_rebalance_targets": quality.get("has_rebalance_targets"),
     }
 

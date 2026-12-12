@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 from financetracker.bot import jobs  # noqa: E402
-from financetracker.bot import services  # noqa: E402
+from financetracker.bot import alerts_service as services  # noqa: E402
 
 
 @contextmanager

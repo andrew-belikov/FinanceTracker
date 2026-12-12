@@ -9,13 +9,33 @@ from typing import Any
 from financetracker.domain.cashflows import (
     build_operation_cashflows_for_snapshot_interval,
     normalize_operation_currency,
+    rebase_twr_to_period,
     sum_decimal_values_for_snapshot_interval,
 )
+from financetracker.domain.performance import flows_at_snapshots
 from financetracker.reporting.payload_identity import build_asset_identity, pick_alias_row
 from financetracker.reporting.runtime import normalize_decimal, to_iso_datetime
 
 
 DEFAULT_AI_TOP_LIMIT = 5
+
+
+def validate_monthly_snapshots(start: dict | None, end: dict, daily: list[dict]) -> None:
+    for row in ([start] if start else []) + daily:
+        if row.get("total_value") is None or row.get("snapshot_at") is None:
+            raise ValueError(f"Недостаточно данных для оценки портфеля за {row['snapshot_date']}.")
+        if normalize_operation_currency(row.get("currency")) != "RUB":
+            raise ValueError("Для рублёвого отчёта нужны сопоставимые оценки портфеля в RUB.")
+    if any(end.get(key) != daily[-1].get(key) for key in ("id", "snapshot_at", "total_value")):
+        raise ValueError("Последняя оценка не совпадает с дневным рядом.")
+
+
+def period_twr(twr_series, start: date, end_exclusive: date) -> dict[date, Decimal]:
+    if not twr_series:
+        return {}
+    dates, _, returns = twr_series
+    period = rebase_twr_to_period(dates, returns, start, end_exclusive)
+    return {day: normalize_decimal(round(rate * 100.0, 6)) for day, rate in period.items()}
 
 
 def build_timeseries_daily(
@@ -40,7 +60,9 @@ def build_timeseries_daily(
 
     for row in snapshot_rows:
         snapshot_date = row["snapshot_date"]
-        portfolio_value = normalize_decimal(row.get("total_value"))
+        if row.get("total_value") is None:
+            raise ValueError(f"Нет оценки портфеля за {snapshot_date}.")
+        portfolio_value = normalize_decimal(row["total_value"])
         interval_args = (previous_snapshot_date, snapshot_date)
         has_currency_aware_cashflows = operation_cashflows_by_currency_day is not None
         interval_operation_cashflows = build_operation_cashflows_for_snapshot_interval(
@@ -117,12 +139,33 @@ def build_timeseries_daily(
     return rows
 
 
+def valuation_series(
+    rows: list[dict], snapshots: list[dict], prior: dict | None, external: list[dict],
+) -> tuple[list[dict], Decimal]:
+    """Keep v1 calendar facts intact and add flows matched to exact valuation times."""
+    observations = ([prior] if prior else []) + snapshots
+    flows = flows_at_snapshots(observations, external)
+    total = Decimal(0)
+    result = []
+    for index, row in enumerate(rows):
+        day = row["date"]
+        flow = flows.get(day, Decimal(0)) if index or prior else Decimal(0)
+        total += flow
+        pnl = row["portfolio_value"] - rows[index - 1]["portfolio_value"] - flow if index else Decimal(0)
+        result.append({**row, "valuation_net_external_flow": flow, "valuation_day_pnl": pnl})
+    return result, total
+
+
+def day_result(row: dict) -> Decimal:
+    return normalize_decimal(row.get("valuation_day_pnl", row.get("day_pnl")))
+
+
 def find_best_and_worst_day(rows: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    meaningful_rows = rows[1:] if len(rows) > 1 else rows
+    meaningful_rows = rows[1:]
     if not meaningful_rows:
         return None, None
-    best_day = max(meaningful_rows, key=lambda row: normalize_decimal(row.get("day_pnl")))
-    worst_day = min(meaningful_rows, key=lambda row: normalize_decimal(row.get("day_pnl")))
+    best_day = max(meaningful_rows, key=day_result)
+    worst_day = min(meaningful_rows, key=day_result)
     return best_day, worst_day
 
 
@@ -131,7 +174,8 @@ def resolve_start_metrics(
     daily_rows: list[dict[str, Any]],
 ) -> tuple[Decimal | None, int | None]:
     if start_snapshot is not None:
-        return normalize_decimal(start_snapshot.get("total_value")), start_snapshot.get("id")
+        value = start_snapshot.get("total_value")
+        return normalize_decimal(value) if value is not None else None, start_snapshot.get("id")
     if daily_rows:
         return normalize_decimal(daily_rows[0].get("portfolio_value")), daily_rows[0].get("snapshot_id")
     return None, None

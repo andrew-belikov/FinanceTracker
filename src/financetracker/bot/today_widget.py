@@ -45,12 +45,7 @@ def _read_state():
 
 
 def _save_state(bot, state):
-    stored = _read_state()
-    # Keep existing flat files readable by the previous homeserver image.
-    payload = state if stored is not None and "bot_id" not in stored else {
-        "bot_id": bot.id,
-        "messages": state,
-    }
+    payload = {"bot_id": bot.id, "messages": state}
     temp_path = STATE_PATH.with_name(f".{STATE_PATH.name}.tmp")
     descriptor = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
@@ -61,10 +56,14 @@ def _save_state(bot, state):
 async def _load_state(bot):
     stored = _read_state()
     if stored is not None:
-        if "bot_id" not in stored:
-            return stored
-        if stored["bot_id"] == bot.id:
+        if stored.get("bot_id") == bot.id:
             return stored["messages"]
+        if "bot_id" not in stored:
+            # Flat files have no proof of ownership. Keep the original for
+            # rollback, but only Telegram can confirm an old message is ours.
+            backup = STATE_PATH.with_name(f"{STATE_PATH.name}.{_digest(json.dumps(stored))[:16]}.legacy")
+            if not backup.exists():
+                os.link(STATE_PATH, backup)
 
     # The previous version used Telegram pins to remember active messages.
     state = {}

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from telegram.ext import ContextTypes
 
@@ -11,6 +12,7 @@ from financetracker.bot.notification_jobs import (
     build_income_event_notification_text as build_income_event_notification_text_impl,
 )
 from financetracker.bot.notification_delivery import (
+    is_uncertain_delivery,
     notification_deliveries_are_complete,
     send_tracked_notification,
 )
@@ -25,6 +27,7 @@ from financetracker.bot.notification_repository import (
     notification_deliveries_complete,
     release_daily_job_run,
     release_notification_delivery,
+    started_job_lease_expires_at,
 )
 from financetracker.bot.alerts_service import (
     build_triggers_messages,
@@ -40,8 +43,9 @@ from financetracker.bot.scheduled_job_runs import (
     claim_scheduled_job_run,
     finalize_scheduled_job_run,
     heartbeat_scheduled_job_run,
+    schedule_same_day_retry,
 )
-from financetracker.bot.report_client import ReporterClientError, request_monthly_report_pdf
+from financetracker.bot.report_client import request_monthly_report_pdf
 from financetracker.bot.runtime import (
     DAILY_JOB_HOUR,
     DAILY_JOB_SCHEDULE_LABEL,
@@ -617,378 +621,184 @@ async def _run_yesterday_peak_alert_job(
     )
 
 
+@dataclass
+class _DeliveryResult:
+    sent: int = 0
+    failed: int = 0
+    retry: bool = False
+
+    def failure(self, *, retry=True):
+        self.failed += 1
+        self.retry |= retry
+
+
+def _daily_plan(today):
+    """Plan required builders independently of their success or output."""
+    builders = []
+    if today == last_day_of_month(today):
+        builders.append(("month_report", build_month_summary))
+    if today.weekday() == 4:
+        builders.append(("week_report", build_week_summary))
+    builders.append(("triggers", build_triggers_messages))
+    return builders
+
+
+def _prepare_daily_texts(today, key, result):
+    from financetracker.bot.summary_service import SummaryUnavailable
+
+    parts = []
+    for kind, build in _daily_plan(today):
+        try:
+            if kind == "triggers":
+                messages = build()
+                if not isinstance(messages, list) or not all(messages):
+                    raise ValueError("Invalid trigger messages")
+                parts.extend((f"trigger:{index}", message) for index, message in enumerate(messages))
+            elif not _all_notification_deliveries_complete(
+                notification_kind="scheduled_job", notification_key=key, message_types={kind},
+            ):
+                message = build()
+                if isinstance(message, SummaryUnavailable) or not message or not message.strip():
+                    raise ValueError("Required daily summary unavailable")
+                parts.append((kind, message))
+        except Exception:
+            result.failure()
+            logger.exception("daily_job_prepare_failed", "Failed to prepare scheduled message.",
+                             {"message_type": kind, "today": today.isoformat()})
+    return parts
+
+
+async def _deliver_parts(*, parts, key, lease, result):
+    for chat_id in TARGET_CHAT_IDS:
+        if not _heartbeat_scheduled_job_run(**lease):
+            result.failure(retry=False)
+            return
+        for kind, send in parts:
+            try:
+                delivered = await _send_tracked_notification(
+                    notification_kind="scheduled_job", notification_key=key,
+                    chat_id=chat_id, message_type=kind, send=lambda: send(chat_id),
+                )
+                result.sent += int(delivered)
+                if delivered:
+                    logger.info("daily_job_message_sent", "Daily job message sent.",
+                                {"chat_id": chat_id, "message_type": kind})
+            except Exception as exc:
+                result.failure(retry=not is_uncertain_delivery(exc))
+                logger.exception("daily_job_message_send_failed", "Failed to send scheduled message.",
+                                 {"chat_id": chat_id, "message_type": kind})
+
+
+async def _deliver_month_pdf(context, *, today, key, lease, result):
+    path, filename = await asyncio.to_thread(request_monthly_report_pdf, year=today.year, month=today.month)
+    try:
+        if not path or not filename:
+            raise ValueError("Monthly PDF unavailable")
+
+        async def send(chat_id):
+            await safe_send_document(
+                context.bot, chat_id, file_path=path, filename=filename, caption="PDF-версия месячного отчёта.",
+            )
+
+        await _deliver_parts(parts=[("month_pdf", send)], key=key, lease=lease, result=result)
+    finally:
+        if path:
+            Path(path).unlink(missing_ok=True)
+
+
+def schedule_startup_lease_check(context, *, session_factory, callback, job_name, run_date):
+    """A crash leaves a live lease. Recheck it once without stealing ownership."""
+    queue = getattr(context, "job_queue", None)
+    if queue is None:
+        return
+    name = f"{job_name}:lease:{run_date.isoformat()}"
+    if queue.get_jobs_by_name(name):
+        return
+    with session_factory() as session:
+        expires = started_job_lease_expires_at(session, job_name=job_name, run_date=run_date)
+    if expires is None:
+        return
+    # The claim uses a strict heartbeat_at < stale_before comparison.
+    when = expires + timedelta(seconds=1)
+    if when.astimezone(TZ).date() == run_date:
+        queue.run_once(callback, when=when, data=(run_date, 0), name=name)
+
+
+async def _execute_daily_delivery(context, *, today, job_name, trigger_source):
+    run, tracked, attempt = _claim_scheduled_job_run(
+        job_name=job_name, run_date=today, trigger_source=trigger_source, scheduled_for=DAILY_JOB_SCHEDULE_LABEL,
+    )
+    if not run:
+        if tracked and trigger_source == "startup_catchup":
+            schedule_startup_lease_check(
+                context, session_factory=db_session, callback=_retry_daily_job, job_name=job_name, run_date=today,
+            )
+        return False
+
+    lease = dict(tracking_available=tracked, attempt_id=attempt, job_name=job_name, run_date=today)
+    key = f"{job_name}:{today.isoformat()}"
+    result = _DeliveryResult()
+    started = datetime.now(timezone.utc)
+    fields = {"today": today.isoformat(), "job_name": job_name, "trigger_source": trigger_source}
+    try:
+        logger.info("daily_job_started", "Daily job started.", fields)
+        if not TARGET_CHAT_IDS:
+            raise ValueError("No recipients for daily delivery")
+        if job_name == MONTHLY_PDF_JOB_NAME:
+            await _deliver_month_pdf(context, today=today, key=key, lease=lease, result=result)
+        else:
+            messages = _prepare_daily_texts(today, key, result)
+            parts = [
+                (kind, lambda chat_id, text=message: safe_send_message(context.bot, chat_id, text, parse_mode="Markdown"))
+                for kind, message in messages
+            ]
+            if parts:
+                await _deliver_parts(parts=parts, key=key, lease=lease, result=result)
+            elif not result.failed:
+                logger.info("daily_job_no_messages", "No outstanding daily messages.", {"today": today.isoformat()})
+    except asyncio.CancelledError:
+        result.failure(retry=False)
+        raise
+    except Exception:
+        result.failure()
+        logger.exception("daily_job_failed", "Failed to prepare or deliver scheduled job.",
+                         {"today": today.isoformat(), "job_name": job_name})
+    finally:
+        _finalize_scheduled_job_run(
+            **lease, trigger_source=trigger_source, sent_total=result.sent, failed_total=result.failed,
+        )
+    logger.info("daily_job_completed", "Daily job attempt finished.", {
+        **fields, "sent_total": result.sent, "failed_total": result.failed,
+        "duration_ms": int((datetime.now(timezone.utc) - started).total_seconds() * 1000),
+    })
+    return result.retry
+
+
+async def _retry_daily_job(context):
+    now = datetime.now(TZ)
+    if now.date() == context.job.data[0]:
+        await _run_daily_job(context, trigger_source="retry", now_local=now)
+
+
 async def _run_daily_job(
     context: ContextTypes.DEFAULT_TYPE,
     *,
     trigger_source: str,
     now_local: datetime | None = None,
 ):
-    """
-    Авто-рассылки по расписанию (по TIMEZONE):
-    - каждый день в заданное время: проверка годового плана
-    - каждую пятницу в заданное время: недельный отчёт (/week)
-    - в последний день месяца в заданное время: месячный отчёт (/month) и PDF-версия
-
-    Важно: если Markdown сломается из-за динамических данных — отправляем тем же текстом без разметки.
-    """
-    now_local = now_local or datetime.now(TZ)
-    today = now_local.date()
-    is_month_end = today == last_day_of_month(today)
-    is_friday = today.weekday() == 4  # Monday=0 ... Friday=4
-    started_at = datetime.now(TZ)
-    started_monotonic = datetime.now(timezone.utc)
-    scheduled_for = DAILY_JOB_SCHEDULE_LABEL
-    daily_should_run, daily_tracking_available, daily_attempt_id = _claim_scheduled_job_run(
-        job_name=DAILY_JOB_NAME,
-        run_date=today,
-        trigger_source=trigger_source,
-        scheduled_for=scheduled_for,
-    )
-    month_pdf_should_run = False
-    month_pdf_tracking_available = False
-    month_pdf_attempt_id = None
-    if is_month_end:
-        month_pdf_should_run, month_pdf_tracking_available, month_pdf_attempt_id = _claim_scheduled_job_run(
-            job_name=MONTHLY_PDF_JOB_NAME,
-            run_date=today,
-            trigger_source=trigger_source,
-            scheduled_for=scheduled_for,
-        )
-
-    if not daily_should_run and not month_pdf_should_run:
-        return
-
-    logger.info(
-        "daily_job_started",
-        "Daily job started.",
-        {
-            "today": today.isoformat(),
-            "scheduled_for": scheduled_for,
-            "started_at": started_at.isoformat(),
-            "is_month_end": is_month_end,
-            "is_friday": is_friday,
-            "trigger_source": trigger_source,
-            "tracking_available": daily_tracking_available or month_pdf_tracking_available,
-            "daily_should_run": daily_should_run,
-            "month_pdf_should_run": month_pdf_should_run,
-        },
-    )
-
-    month_text = None
-    month_pdf_path = None
-    month_pdf_filename = None
-    week_text = None
-    triggers: list[str] = []
-
-    try:
-        if daily_should_run and is_month_end:
-            month_text = build_month_summary()
-    except Exception:
-        logger.exception("daily_job_month_summary_failed", "Failed to build month summary.")
-
-    try:
-        if daily_should_run and is_friday:
-            week_text = build_week_summary()
-    except Exception:
-        logger.exception("daily_job_week_summary_failed", "Failed to build week summary.")
-
-    try:
-        if daily_should_run:
-            triggers = build_triggers_messages()
-    except Exception:
-        logger.exception("daily_job_triggers_failed", "Failed to build trigger messages.")
-
-    if month_pdf_should_run:
+    today = (now_local or datetime.now(TZ)).date()
+    jobs = [DAILY_JOB_NAME]
+    if today == last_day_of_month(today):
+        jobs.append(MONTHLY_PDF_JOB_NAME)
+    retry = False
+    for job_name in jobs:
         try:
-            month_pdf_path, month_pdf_filename = await asyncio.to_thread(
-                request_monthly_report_pdf,
-                year=today.year,
-                month=today.month,
-            )
-        except ReporterClientError as exc:
-            logger.warning(
-                "daily_job_monthly_pdf_failed",
-                "Failed to fetch monthly PDF report for daily job.",
-                {
-                    "today": today.isoformat(),
-                    "error": str(exc),
-                    "trigger_source": trigger_source,
-                },
+            retry |= await _execute_daily_delivery(
+                context, today=today, job_name=job_name, trigger_source=trigger_source,
             )
         except Exception:
-            logger.exception(
-                "daily_job_monthly_pdf_failed",
-                "Failed to fetch monthly PDF report for daily job.",
-                {
-                    "today": today.isoformat(),
-                    "trigger_source": trigger_source,
-                },
-            )
-
-    logger.info(
-        "daily_job_messages_prepared",
-        "Daily job prepared messages.",
-        {
-            "month_report_ready": bool(month_text),
-            "month_pdf_ready": bool(month_pdf_path),
-            "week_report_ready": bool(week_text),
-            "triggers_count": len(triggers),
-            "trigger_source": trigger_source,
-        },
-    )
-
-    # Нечего отправлять — выходим тихо.
-    if not month_pdf_should_run and not month_text and not week_text and not triggers:
-        _finalize_scheduled_job_run(
-            tracking_available=daily_tracking_available,
-            attempt_id=daily_attempt_id,
-            job_name=DAILY_JOB_NAME,
-            run_date=today,
-            trigger_source=trigger_source,
-            sent_total=0,
-            failed_total=0,
-        )
-        logger.info(
-            "daily_job_no_messages",
-            "Daily job had no messages to send.",
-            {"today": today.isoformat(), "trigger_source": trigger_source},
-        )
-        return
-
-    sent_total = 0
-    failed_total = 0
-    daily_sent_total = 0
-    daily_failed_total = 0
-    month_sent_total = 0
-    month_failed_total = 0
-
-    if daily_should_run and not _heartbeat_scheduled_job_run(
-        tracking_available=daily_tracking_available,
-        job_name=DAILY_JOB_NAME,
-        run_date=today,
-        attempt_id=daily_attempt_id,
-    ):
-        daily_should_run = False
-    if month_pdf_should_run and not _heartbeat_scheduled_job_run(
-        tracking_available=month_pdf_tracking_available,
-        job_name=MONTHLY_PDF_JOB_NAME,
-        run_date=today,
-        attempt_id=month_pdf_attempt_id,
-    ):
-        month_pdf_should_run = False
-    if not daily_should_run and not month_pdf_should_run:
-        if month_pdf_path and os.path.exists(month_pdf_path):
-            os.remove(month_pdf_path)
-        return
-
-    try:
-        for chat_id in TARGET_CHAT_IDS:
-            if daily_should_run and not _heartbeat_scheduled_job_run(
-                tracking_available=daily_tracking_available,
-                job_name=DAILY_JOB_NAME,
-                run_date=today,
-                attempt_id=daily_attempt_id,
-            ):
-                daily_should_run = False
-            if month_pdf_should_run and not _heartbeat_scheduled_job_run(
-                tracking_available=month_pdf_tracking_available,
-                job_name=MONTHLY_PDF_JOB_NAME,
-                run_date=today,
-                attempt_id=month_pdf_attempt_id,
-            ):
-                month_pdf_should_run = False
-            if not daily_should_run and not month_pdf_should_run:
-                break
-            # Отдельные try/except на каждое сообщение: чтобы одно падение не глушило всё.
-            if daily_should_run and is_month_end:
-                if month_text:
-                    try:
-                        delivered_now = await _send_tracked_notification(
-                            notification_kind="scheduled_job",
-                            notification_key=f"{DAILY_JOB_NAME}:{today.isoformat()}",
-                            chat_id=chat_id,
-                            message_type="month_report",
-                            send=lambda chat_id=chat_id: safe_send_message(
-                                context.bot,
-                                chat_id,
-                                month_text,
-                                parse_mode="Markdown",
-                            ),
-                        )
-                        daily_sent_total += int(delivered_now)
-                        sent_total += int(delivered_now)
-                        if delivered_now:
-                            logger.info(
-                                "daily_job_message_sent",
-                                "Daily job message sent.",
-                                {"chat_id": chat_id, "message_type": "month_report"},
-                            )
-                    except Exception:
-                        daily_failed_total += 1
-                        failed_total += 1
-                        logger.exception(
-                            "daily_job_message_send_failed",
-                            "Failed to send daily job month report.",
-                            {"chat_id": chat_id, "message_type": "month_report"},
-                        )
-                else:
-                    daily_failed_total += 1
-                    failed_total += 1
-                    logger.warning(
-                        "daily_job_month_report_unavailable",
-                        "Monthly text report is unavailable for daily job delivery.",
-                        {
-                            "chat_id": chat_id,
-                            "trigger_source": trigger_source,
-                            "today": today.isoformat(),
-                        },
-                    )
-
-            if month_pdf_should_run:
-                if month_pdf_path and month_pdf_filename:
-                    try:
-                        delivered_now = await _send_tracked_notification(
-                            notification_kind="scheduled_job",
-                            notification_key=f"{MONTHLY_PDF_JOB_NAME}:{today.isoformat()}",
-                            chat_id=chat_id,
-                            message_type="month_pdf",
-                            send=lambda chat_id=chat_id: safe_send_document(
-                                context.bot,
-                                chat_id,
-                                file_path=month_pdf_path,
-                                filename=month_pdf_filename,
-                                caption="PDF-версия месячного отчёта.",
-                            ),
-                        )
-                        month_sent_total += int(delivered_now)
-                        sent_total += int(delivered_now)
-                        if delivered_now:
-                            logger.info(
-                                "daily_job_message_sent",
-                                "Daily job message sent.",
-                                {"chat_id": chat_id, "message_type": "month_pdf"},
-                            )
-                    except Exception:
-                        month_failed_total += 1
-                        failed_total += 1
-                        logger.exception(
-                            "daily_job_message_send_failed",
-                            "Failed to send daily job monthly PDF report.",
-                            {"chat_id": chat_id, "message_type": "month_pdf"},
-                        )
-                else:
-                    month_failed_total += 1
-                    failed_total += 1
-                    logger.warning(
-                        "daily_job_month_delivery_unavailable",
-                        "Monthly PDF delivery is unavailable.",
-                        {
-                            "chat_id": chat_id,
-                            "trigger_source": trigger_source,
-                            "today": today.isoformat(),
-                        },
-                    )
-
-            if daily_should_run and is_friday and week_text:
-                try:
-                    delivered_now = await _send_tracked_notification(
-                        notification_kind="scheduled_job",
-                        notification_key=f"{DAILY_JOB_NAME}:{today.isoformat()}",
-                        chat_id=chat_id,
-                        message_type="week_report",
-                        send=lambda chat_id=chat_id: safe_send_message(
-                            context.bot,
-                            chat_id,
-                            week_text,
-                            parse_mode="Markdown",
-                        ),
-                    )
-                    daily_sent_total += int(delivered_now)
-                    sent_total += int(delivered_now)
-                    if delivered_now:
-                        logger.info(
-                            "daily_job_message_sent",
-                            "Daily job message sent.",
-                            {"chat_id": chat_id, "message_type": "week_report"},
-                        )
-                except Exception:
-                    daily_failed_total += 1
-                    failed_total += 1
-                    logger.exception(
-                        "daily_job_message_send_failed",
-                        "Failed to send daily job week report.",
-                        {"chat_id": chat_id, "message_type": "week_report"},
-                    )
-
-            if daily_should_run:
-                for trigger_index, msg in enumerate(triggers):
-                    try:
-                        delivered_now = await _send_tracked_notification(
-                            notification_kind="scheduled_job",
-                            notification_key=f"{DAILY_JOB_NAME}:{today.isoformat()}",
-                            chat_id=chat_id,
-                            message_type=f"trigger:{trigger_index}",
-                            send=lambda chat_id=chat_id, msg=msg: safe_send_message(
-                                context.bot,
-                                chat_id,
-                                msg,
-                                parse_mode="Markdown",
-                            ),
-                        )
-                        daily_sent_total += int(delivered_now)
-                        sent_total += int(delivered_now)
-                        if delivered_now:
-                            logger.info(
-                                "daily_job_message_sent",
-                                "Daily job message sent.",
-                                {"chat_id": chat_id, "message_type": "trigger"},
-                            )
-                    except Exception:
-                        daily_failed_total += 1
-                        failed_total += 1
-                        logger.exception(
-                            "daily_job_message_send_failed",
-                            "Failed to send daily job trigger message.",
-                            {"chat_id": chat_id, "message_type": "trigger"},
-                        )
-    finally:
-        if month_pdf_path and os.path.exists(month_pdf_path):
-            os.remove(month_pdf_path)
-
-    duration_ms = int((datetime.now(timezone.utc) - started_monotonic).total_seconds() * 1000)
-    if daily_should_run:
-        _finalize_scheduled_job_run(
-            tracking_available=daily_tracking_available,
-            attempt_id=daily_attempt_id,
-            job_name=DAILY_JOB_NAME,
-            run_date=today,
-            trigger_source=trigger_source,
-            sent_total=daily_sent_total,
-            failed_total=daily_failed_total,
-        )
-    if month_pdf_should_run:
-        _finalize_scheduled_job_run(
-            tracking_available=month_pdf_tracking_available,
-            attempt_id=month_pdf_attempt_id,
-            job_name=MONTHLY_PDF_JOB_NAME,
-            run_date=today,
-            trigger_source=trigger_source,
-            sent_total=month_sent_total,
-            failed_total=month_failed_total,
-        )
-    logger.info(
-        "daily_job_completed",
-        "Daily job completed.",
-        {
-            "today": today.isoformat(),
-            "duration_ms": duration_ms,
-            "sent_total": sent_total,
-            "failed_total": failed_total,
-            "daily_sent_total": daily_sent_total,
-            "daily_failed_total": daily_failed_total,
-            "month_sent_total": month_sent_total,
-            "month_failed_total": month_failed_total,
-            "trigger_source": trigger_source,
-            "tracking_available": daily_tracking_available or month_pdf_tracking_available,
-        },
-    )
+            retry = True
+            logger.exception("daily_job_tracking_failed", "Could not claim or finalize scheduled job.",
+                             {"today": today.isoformat(), "job_name": job_name})
+    if retry:
+        schedule_same_day_retry(context, callback=_retry_daily_job, run_date=today, job_name=DAILY_JOB_NAME, tz=TZ)

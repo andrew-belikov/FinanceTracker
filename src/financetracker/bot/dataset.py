@@ -21,10 +21,9 @@ from financetracker.bot.portfolio_repository import (
 from financetracker.bot.reporting_account import resolve_reporting_account_id
 from financetracker.bot.runtime import (
     ACCOUNT_FRIENDLY_NAME,
-    IIS_TAX_DEDUCTION_CATEGORY,
     REPORTING_ACCOUNT_UNAVAILABLE_TEXT,
     TZ_NAME,
-    db_session,
+    read_report_session as db_session,
     decimal_to_str,
     json_default,
     normalize_decimal,
@@ -36,17 +35,21 @@ from financetracker.bot.runtime import (
 from financetracker.bot.performance_service import compute_twr_timeseries
 from financetracker.domain.assets import (
     build_asset_alias_lookup,
+    pick_alias_row,
     build_logical_asset_id,
     build_reconciliation_by_asset_type,
 )
 from financetracker.domain.cashflows import (
     add_operation_cashflow_by_currency_day,
+    income_tax_components,
+    operation_cashflow,
     build_operation_cashflows_for_snapshot_interval,
     normalize_operation_currency,
     rebase_twr_to_period,
     sum_decimal_values_for_snapshot_interval,
 )
-from financetracker.domain.operations import classify_operation_group, is_income_event_backed_tax_operation
+from financetracker.domain.operations import classify_operation_group
+from financetracker.domain.performance import flows_at_snapshots
 
 
 def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[dict], list[dict]]:
@@ -66,6 +69,12 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
     base_currency = normalize_operation_currency(latest_snapshot.get("currency"))
 
     daily_rows = get_daily_snapshot_rows(session, account_id)
+    if not daily_rows or any(row["total_value"] is None for row in daily_rows):
+        raise ValueError("Нет оценки портфеля за один из дней экспорта.")
+    if base_currency != "RUB" or any(
+        normalize_operation_currency(row.get("currency", base_currency)) != base_currency for row in daily_rows
+    ):
+        raise ValueError("Для расчёта доходности нужны сопоставимые рублёвые оценки.")
     positions_rows = list(get_positions_for_snapshot(session, latest_snapshot["id"]))
     asset_alias_rows = list(get_asset_alias_rows(session))
     asset_alias_by_instrument_uid, asset_alias_by_figi = build_asset_alias_lookup(asset_alias_rows)
@@ -110,13 +119,9 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
         if group == "other":
             unknown_operation_groups += 1
 
-        alias_row = None
         instrument_uid = row.get("instrument_uid")
         figi = row.get("figi")
-        if instrument_uid:
-            alias_row = asset_alias_by_instrument_uid.get(instrument_uid)
-        if alias_row is None and figi:
-            alias_row = asset_alias_by_figi.get(figi)
+        alias_row = pick_alias_row(row, asset_alias_by_instrument_uid, asset_alias_by_figi)
 
         asset_uid = row.get("asset_uid") or (alias_row.get("asset_uid") if alias_row is not None else None)
         logical_asset_id = build_logical_asset_id(
@@ -130,30 +135,7 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
             mojibake_detected_count += 1
 
         amount = normalize_decimal(row["amount"])
-        amount_abs = abs(amount)
-        cashflow_field: str | None = None
-        cashflow_amount = Decimal("0")
-        if local_date is not None:
-            if group == "deposit" and row.get("cashflow_category") == IIS_TAX_DEDUCTION_CATEGORY:
-                cashflow_field = "iis_tax_deduction_income"
-                cashflow_amount = amount_abs
-            elif group == "deposit":
-                cashflow_field = "deposits"
-                cashflow_amount = amount_abs
-            elif group == "withdrawal":
-                cashflow_field = "withdrawals"
-                cashflow_amount = amount_abs
-            elif group == "commission":
-                cashflow_field = "commissions"
-                cashflow_amount = amount_abs
-            elif group == "income_tax" and not is_income_event_backed_tax_operation(row["operation_type"]):
-                if amount < 0:
-                    cashflow_field = "operation_taxes"
-                    cashflow_amount = amount_abs
-                elif amount > 0:
-                    cashflow_field = "operation_tax_refunds"
-                    cashflow_amount = amount
-
+        cashflow_field, cashflow_amount = operation_cashflow(row, group, amount)
         if local_date is not None and cashflow_field is not None:
             add_operation_cashflow_by_currency_day(
                 cashflows_by_currency_day,
@@ -203,16 +185,12 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
             figi=row.get("figi"),
         )
         net_amount = normalize_decimal(row["net_amount"])
-        tax_amount = normalize_decimal(row["tax_amount"])
         currency = normalize_operation_currency(row.get("currency"))
         if currency == base_currency and base_currency != "UNKNOWN":
             income_net_by_day[event_date] = income_net_by_day.get(event_date, Decimal("0")) + net_amount
-            if tax_amount < 0:
-                income_tax_by_day[event_date] = income_tax_by_day.get(event_date, Decimal("0")) + abs(tax_amount)
-            elif tax_amount > 0:
-                income_tax_refunds_by_day[event_date] = (
-                    income_tax_refunds_by_day.get(event_date, Decimal("0")) + tax_amount
-                )
+            withheld, refunded = income_tax_components(row)
+            income_tax_by_day[event_date] = income_tax_by_day.get(event_date, Decimal(0)) + withheld
+            income_tax_refunds_by_day[event_date] = income_tax_refunds_by_day.get(event_date, Decimal(0)) + refunded
         income_csv_rows.append(
             {
                 "event_date": event_date,
@@ -231,6 +209,9 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
             }
         )
 
+    valuation_flows = flows_at_snapshots(daily_rows, [
+        row for row in operations_rows if normalize_operation_currency(row.get("currency")) == base_currency
+    ])
     daily_csv_rows: list[dict] = []
     previous_value: Decimal | None = None
     previous_snapshot_date: date | None = None
@@ -271,7 +252,7 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
             *interval_args,
         )
         net_external_flow = deposits - withdrawals
-        net_cashflow = net_external_flow
+        net_cashflow = valuation_flows.get(snapshot_date, Decimal(0))
         day_pnl = Decimal("0")
         if previous_value is not None:
             day_pnl = portfolio_value - previous_value - net_cashflow
@@ -311,13 +292,9 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
 
     positions_csv_rows: list[dict] = []
     for row in positions_rows:
-        alias_row = None
         instrument_uid = row.get("instrument_uid")
         figi = row.get("figi")
-        if instrument_uid:
-            alias_row = asset_alias_by_instrument_uid.get(instrument_uid)
-        if alias_row is None and figi:
-            alias_row = asset_alias_by_figi.get(figi)
+        alias_row = pick_alias_row(row, asset_alias_by_instrument_uid, asset_alias_by_figi)
 
         asset_uid = row.get("asset_uid") or (alias_row.get("asset_uid") if alias_row is not None else None)
         logical_asset_id = build_logical_asset_id(
@@ -370,10 +347,7 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
     period_start_value = normalize_decimal(daily_csv_rows[0]["portfolio_value"])
     period_end_value = current_value
     period_net_cashflow = sum((row["net_cashflow"] for row in daily_csv_rows[1:]), Decimal("0"))
-    period_external_cashflow = sum(
-        (row["deposits"] - row["withdrawals"] for row in daily_csv_rows[1:]),
-        Decimal("0"),
-    )
+    period_external_cashflow = period_net_cashflow
     period_pnl_abs = period_end_value - period_start_value - period_external_cashflow
     has_full_history_from_zero = period_start_value == Decimal("0")
     reconciliation_rows, positions_value_sum, reconciliation_gap_abs = build_reconciliation_by_asset_type(
@@ -463,12 +437,12 @@ def build_dataset_export(session) -> tuple[dict, list[dict], list[dict], list[di
         },
         "assumptions": [
             "В operations включены только исполненные операции после дедупликации по operation_id.",
-            "Дневные cashflow-агрегаты привязаны к локальной дате Europe/Moscow.",
+            "Пополнения и выводы привязаны к местной дате. net_cashflow и P&L учитывают поток между моментами оценки.",
             "Operation cashflows разделяются по валютам; P&L снапшота нейтрализует только внешний поток в его базовой валюте.",
             "UNKNOWN и отличающиеся от базовой валюты operation cashflows сохраняются в operation_cashflows_by_currency и не конвертируются.",
-            "income_net в daily timeseries уже учитывает удержанный налог из income_events.",
+            "income_net в daily timeseries уже учитывает удержанный налог по операциям купонов и дивидендов.",
             "iis_tax_deduction_income считается доходом портфеля и не входит во внешний денежный поток.",
-            "operation_taxes_total не включает dividend/coupon tax, если тот же налог уже представлен в income_events.",
+            "operation_taxes_total не включает dividend/coupon tax, эти налоги входят в income_taxes_total по датам списаний.",
             "Удержанный налог хранится как положительный расход, а положительный signed tax cashflow экспортируется отдельно как tax refund.",
             "Архив считается period-first: lifetime return не вычисляется без полной истории с нуля.",
             "reconciliation_by_asset_type строится от snapshot totals по классам активов; нераскрытый остаток остаётся residual.",
@@ -514,11 +488,11 @@ def build_dataset_readme(dataset: dict) -> str:
         "- Денежные значения в JSON сохраняются как строки, чтобы не терять точность.\n"
         "- `operation_group` нормализует сырые типы операций; налоги по операциям экспортируются как `income_tax`.\n"
         "- `logical_asset_id` строится из `asset_uid` и нужен для склейки бумаг при смене FIGI.\n"
-        "- `income_net` в дневном ряду уже очищен от удержанного налога по income_events.\n"
+        "- `income_net` в дневном ряду уже очищен от удержанного налога по датам исполнения операций.\n"
         "- `iis_tax_deduction_income` — отдельный доход; `total_income_net` включает его вместе с купонами и дивидендами.\n"
         "- В TWR и `period_external_cashflow` входят только собственные пополнения и выводы.\n"
         "- `operation_cashflows_by_currency` хранит operation cashflows раздельно; `UNKNOWN` и foreign currency не нейтрализуют P&L базовой валюты.\n"
-        "- `taxes_total` дедуплицирован: dividend/coupon tax не суммируется второй раз из operations, если он уже попал в income_events.\n"
+        "- `taxes_total` дедуплицирован: dividend/coupon tax не суммируется второй раз из operations, он входит в income_taxes_total.\n"
         "- `tax_refunds_total` — отдельный возврат налога и не является отрицательным налоговым расходом.\n"
         "- Если `has_full_history_from_zero=false`, архив нельзя трактовать как полную lifetime-историю портфеля.\n"
         "- Если `reconciliation_gap_abs` не равен нулю, смотрите `reconciliation_by_asset_type`: это residual между snapshot totals и суммой позиционных оценок.\n"

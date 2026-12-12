@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from financetracker.reporting.formatting import display_date, display_pct, display_rub, to_decimal
+from financetracker.reporting.formatting import display_date, display_pct, display_rub, to_decimal, valuation_label, valuation_summary
 
 
 def report_title_default(payload: dict[str, Any]) -> str:
@@ -13,7 +13,7 @@ def report_title_default(payload: dict[str, Any]) -> str:
 
 
 def build_deterministic_monthly_narrative(payload: dict[str, Any]) -> dict[str, Any]:
-    summary, flow = payload["summary_metrics"], payload["position_flow_groups"]
+    summary, flow = valuation_summary(payload), payload["position_flow_groups"]
     movers, quality = payload["instrument_movers"], payload["data_quality"]
     takeaways: list[str] = []
     for key, label in (("new", "Новые позиции"), ("closed", "Полностью закрыты")):
@@ -43,7 +43,7 @@ def build_deterministic_monthly_narrative(payload: dict[str, Any]) -> dict[str, 
         "schema_version": "monthly_fallback_narrative.v1",
         "report_title": report_title_default(payload),
         "executive_summary": [
-            f"На конец месяца портфель оценён в {display_rub(summary.get('current_value'), precision=0)}.",
+            f"Портфель {valuation_label(payload)} оценён в {display_rub(summary.get('current_value'), precision=0)}.",
             f"Результат периода составил {display_rub(summary.get('period_pnl_abs'), precision=0)} при TWR {display_pct(summary.get('period_twr_pct'), precision=2)}.",
             f"Чистый внешний поток за месяц: {display_rub(summary.get('net_external_flow'), precision=0)}.",
         ],

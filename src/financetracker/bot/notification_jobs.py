@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+
+from financetracker.bot.money import currency_label
+from financetracker.domain.cashflows import normalize_operation_currency
+
 
 def build_income_event_notification_text(
     row: dict, *, annualize_simple_yield_pct, fmt_signed_amount, fmt_plain_pct
@@ -9,12 +15,13 @@ def build_income_event_notification_text(
     event_type = row["event_type"]
     icon = "💸" if event_type == "coupon" else "💰"
     action_line = "Купон зачислен" if event_type == "coupon" else "Дивиденды зачислены"
-    net_amount = float(row["net_amount"])
+    net_amount = row["net_amount"]
+    unit = currency_label(row.get("currency"))
     net_yield_pct = float(row["net_yield_pct"])
     lines = [
         f"{icon} {row['instrument_name']}",
         action_line,
-        f"{fmt_signed_amount(net_amount)} ₽ ({fmt_plain_pct(net_yield_pct)} %)",
+        f"{fmt_signed_amount(net_amount)} {unit} ({fmt_plain_pct(net_yield_pct)} %)",
     ]
     annualized_pct = annualize_simple_yield_pct(net_yield_pct, row.get("coupon_period_days"))
     if event_type == "coupon" and annualized_pct is not None:
@@ -106,14 +113,29 @@ async def check_invest_notifications(
 
     for row in rows:
         amount = normalize_decimal(row["amount"])
-        with db_session() as session:
-            text_msg = build_invest_text_for_account(
-                session, account_id, amount,
-                header=f"💸 Получено пополнение: {fmt_decimal_rub(amount, precision=0)}",
+        currency = normalize_operation_currency(row.get("currency"))
+        if currency == "RUB":
+            with db_session() as session:
+                text_msg = build_invest_text_for_account(
+                    session, account_id, amount,
+                    header=f"💸 Получено пополнение: {fmt_decimal_rub(amount, precision=0)}",
+                )
+        else:
+            text_msg = (
+                f"💸 Получено пополнение: {amount:.2f} {currency}\n"
+                "План распределения доступен только для рублёвых пополнений."
             )
-        notification_key = str(row["operation_id"])
+        operation_id = str(row["operation_id"])
+        if row.get("legacy_delivery"):
+            if row.get("ambiguous_delivery"):
+                logger.warning("invest_delivery_ambiguous", "Legacy delivery needs account reconciliation.")
+                continue
+            notification_key = operation_id
+        else:
+            identity = json.dumps([account_id, operation_id], separators=(",", ":")).encode()
+            notification_key = "deposit:" + hashlib.sha256(identity).hexdigest()
         reply_markup = build_iis_tax_deduction_markup(
-            notification_key,
+            operation_id,
             marked=row.get("cashflow_category") == iis_tax_deduction_category,
         )
         for chat_id in target_chat_ids:

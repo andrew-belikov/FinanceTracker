@@ -9,6 +9,17 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from financetracker.domain.operations import (  # noqa: F401 - existing runtime imports
+    BUY_OPERATION_TYPES, COMMISSION_OPERATION_TYPES, DEPOSIT_OPERATION_TYPES,
+    EXECUTED_OPERATION_STATE, IIS_TAX_DEDUCTION_CATEGORY, INCOME_EVENT_TAX_OPERATION_TYPES,
+    INCOME_OPERATION_TYPES, INCOME_TAX_OPERATION_TYPES, SELL_OPERATION_TYPES,
+    TAX_OPERATION_TYPES, WITHDRAWAL_OPERATION_TYPES,
+)
+# Existing bot clients import these display helpers from runtime.
+from financetracker.bot.money import (  # noqa: F401
+    fmt_compact_pct, fmt_compact_rub, fmt_decimal_rub, fmt_pct, fmt_plain_pct,
+    fmt_rub, fmt_signed_amount,
+)
 from financetracker.common.logging_setup import configure_logging, get_logger
 from financetracker.common.time_utils import local_civil_bounds_to_utc, utc_to_local_date
 from financetracker.config.database import read_database_settings
@@ -248,41 +259,6 @@ logger = get_logger("iis_tracker_bot")
 
 engine, SessionLocal = create_session_factory(DB_DSN)
 
-DEPOSIT_OPERATION_TYPES: tuple[str, ...] = ("OPERATION_TYPE_INPUT",)
-IIS_TAX_DEDUCTION_CATEGORY = "iis_tax_deduction"
-COMMISSION_OPERATION_TYPES: tuple[str, ...] = (
-    "OPERATION_TYPE_BROKER_FEE",
-    "OPERATION_TYPE_MARGIN_FEE",
-    "OPERATION_TYPE_SUCCESS_FEE",
-    "OPERATION_TYPE_WITHDRAW_COMMISSION",
-    "OPERATION_TYPE_OTHER_FEE",
-)
-TAX_OPERATION_TYPES: tuple[str, ...] = (
-    "OPERATION_TYPE_TAX",
-    "OPERATION_TYPE_TAX_PROGRESSIVE",
-    "OPERATION_TYPE_TAX_COUPON",
-    "OPERATION_TYPE_TAX_DIVIDEND",
-)
-INCOME_EVENT_TAX_OPERATION_TYPES: tuple[str, ...] = (
-    "OPERATION_TYPE_COUPON_TAX",
-    "OPERATION_TYPE_BOND_TAX",
-    "OPERATION_TYPE_BOND_TAX_PROGRESSIVE",
-    "OPERATION_TYPE_DIVIDEND_TAX",
-    "OPERATION_TYPE_DIVIDEND_TAX_PROGRESSIVE",
-)
-INCOME_TAX_OPERATION_TYPES: tuple[str, ...] = TAX_OPERATION_TYPES + INCOME_EVENT_TAX_OPERATION_TYPES
-INCOME_OPERATION_TYPES: tuple[str, ...] = (
-    "OPERATION_TYPE_COUPON",
-    "OPERATION_TYPE_DIVIDEND",
-)
-WITHDRAWAL_OPERATION_TYPES: tuple[str, ...] = ("OPERATION_TYPE_OUTPUT",)
-BUY_OPERATION_TYPES: tuple[str, ...] = (
-    "OPERATION_TYPE_BUY",
-    "OPERATION_TYPE_BUY_CARD",
-)
-SELL_OPERATION_TYPES: tuple[str, ...] = ("OPERATION_TYPE_SELL",)
-EXECUTED_OPERATION_STATE = "OPERATION_STATE_EXECUTED"
-
 REBALANCE_FEATURE_UNAVAILABLE_TEXT = (
     "Функция таргетов пока недоступна: таблицы ещё не созданы. "
     "Перезапустите tracker и bot или примените миграцию, затем попробуйте снова."
@@ -360,6 +336,17 @@ def should_trigger_polling_self_heal(
     recovery_confirmation_count: int = POLLING_BACKLOG_RECOVERY_CONFIRMATION_COUNT,
 ) -> bool:
     return backlog_detected and detection_streak >= recovery_confirmation_count
+
+
+@contextmanager
+def read_report_session():
+    """Keep all reads for one report on the same committed observations."""
+    from sqlalchemy import text
+
+    with SessionLocal() as session:
+        if session.get_bind().dialect.name == "postgresql":
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        yield session
 
 
 @contextmanager
@@ -645,73 +632,6 @@ def log_update_received(update: Update, command_name: str | None = None) -> None
             "chat_type": getattr(update.effective_chat, "type", None),
         },
     )
-
-
-def fmt_rub(x: float | None, precision: int = 0) -> str:
-    if x is None:
-        return "—"
-    fmt = f"{{:,.{precision}f}} ₽"
-    return fmt.format(x).replace(",", " ")
-
-
-def fmt_decimal_rub(x: Decimal | float | int | None, precision: int = 2) -> str:
-    if x is None:
-        x = Decimal("0")
-    return fmt_rub(float(x), precision=precision)
-
-
-def fmt_pct(x: float | None, precision: int = 2) -> str:
-    if x is None:
-        return "—"
-    fmt = f"{{:+.{precision}f}} %"
-    return fmt.format(x)
-
-
-def fmt_signed_amount(x: float, precision: int = 2) -> str:
-    value = f"{x:,.{precision}f}".replace(",", " ")
-    if "." in value:
-        value = value.rstrip("0").rstrip(".")
-    return f"+{value}"
-
-
-def fmt_plain_pct(x: float, precision: int = 2) -> str:
-    value = f"{x:.{precision}f}"
-    if "." in value:
-        value = value.rstrip("0").rstrip(".")
-    return value
-
-
-def fmt_compact_rub(x: float | None, precision: int = 1, signed: bool = False) -> str:
-    if x is None:
-        return "—"
-
-    abs_value = abs(x)
-    if abs_value >= 1_000_000:
-        scaled = x / 1_000_000
-        unit = "млн ₽"
-    elif abs_value >= 1_000:
-        scaled = x / 1_000
-        unit = "тыс ₽"
-    else:
-        fmt = "{:+,.0f}" if signed else "{:,.0f}"
-        return f"{fmt.format(x).replace(',', ' ')} ₽"
-
-    fmt = f"{{:+,.{precision}f}}" if signed else f"{{:,.{precision}f}}"
-    value = fmt.format(scaled).replace(",", " ")
-    if "." in value:
-        value = value.rstrip("0").rstrip(".")
-    return f"{value} {unit}"
-
-
-def fmt_compact_pct(x: float | None, precision: int = 1, signed: bool = False) -> str:
-    if x is None:
-        return "—"
-
-    fmt = f"{{:+.{precision}f}}" if signed else f"{{:.{precision}f}}"
-    value = fmt.format(x)
-    if "." in value:
-        value = value.rstrip("0").rstrip(".")
-    return f"{value} %"
 
 
 def last_day_of_month(d: date) -> date:

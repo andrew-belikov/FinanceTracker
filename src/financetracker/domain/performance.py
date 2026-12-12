@@ -2,8 +2,75 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from bisect import bisect_left
+from collections.abc import Iterator
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+
+from financetracker.domain.operations import IIS_TAX_DEDUCTION_CATEGORY, classify_operation_group
+
+
+def as_utc(value: datetime) -> datetime:
+    # Legacy rows without an offset are UTC, like common.time_utils.utc_to_local_date.
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def valuation_bounds(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    """Express (start, end] in the half-open interval used by the operations API."""
+    tick = timedelta(microseconds=1)
+    return as_utc(start) + tick, as_utc(end) + tick
+
+
+def external_flows(rows: list[dict]) -> Iterator[tuple[datetime, Decimal]]:
+    """Portfolio sign convention. The IIS deduction is income, not a contribution."""
+    for row in rows:
+        if row.get("date") is None:
+            continue
+        group = classify_operation_group(row.get("operation_type"))
+        if group == "deposit" and row.get("cashflow_category") != IIS_TAX_DEDUCTION_CATEGORY:
+            sign = 1
+        elif group == "withdrawal":
+            sign = -1
+        else:
+            continue
+        yield as_utc(row["date"]), sign * abs(Decimal(str(row.get("amount") or 0)))
+
+
+def flows_at_snapshots(snapshot_rows: list[dict], operations: list[dict]) -> dict[date, Decimal]:
+    """Assign each flow to the first observation at or after it, including across gaps."""
+    instants = [as_utc(row["snapshot_at"]) for row in snapshot_rows]
+    if any(a >= b for a, b in zip(instants, instants[1:])):
+        raise ValueError("Нарушена последовательность времени оценки портфеля.")
+    flows: dict[date, Decimal] = {}
+    for instant, amount in external_flows(operations):
+        index = bisect_left(instants, instant)
+        if index < len(instants):
+            key = snapshot_rows[index]["snapshot_date"]
+            flows[key] = flows.get(key, Decimal(0)) + amount
+    return flows
+
+
+def monthly_valuation_deltas(
+    opening: dict, observations: list[dict], operations: list[dict],
+) -> list[tuple[date, float]]:
+    """One result per observed month. A missing month extends the next interval."""
+    points = [dict(row, snapshot_date=row["month_start"]) for row in observations]
+    flows = flows_at_snapshots(points, operations)
+    previous = Decimal(str(opening["total_value"]))
+    deltas = []
+    for row in points:
+        current = Decimal(str(row["total_value"]))
+        month = row["month_start"]
+        deltas.append((month, float(current - previous - flows.get(month, Decimal(0)))))
+        previous = current
+    return deltas
+
+
+def twr_at_snapshots(
+    snapshot_rows: list[dict], operations: list[dict]
+) -> tuple[list[date], list[float | None], list[float]] | None:
+    flows = flows_at_snapshots(snapshot_rows, operations)
+    return compute_twr_series(snapshot_rows, {day: float(amount) for day, amount in flows.items()})
 
 
 def compute_period_delta_excluding_external_flow(
@@ -38,13 +105,16 @@ def compute_twr_series(
     values = [float(row["total_value"]) if row.get("total_value") is not None else None for row in snapshot_rows]
     cumulative_multiplier = 1.0
     twr: list[float] = [0.0]
+    pending = iter(sorted(net_external_flow_by_day.items()))
+    flow = next(pending, None)
     for index in range(1, len(dates)):
         previous_value, current_value = values[index - 1], values[index]
         previous_date, current_date = dates[index - 1], dates[index]
-        net_external_flow = sum(
-            flow for flow_date, flow in net_external_flow_by_day.items()
-            if previous_date < flow_date <= current_date
-        )
+        net_external_flow = 0.0
+        while flow is not None and flow[0] <= current_date:
+            if flow[0] > previous_date:
+                net_external_flow += flow[1]
+            flow = next(pending, None)
         if previous_value is None or previous_value == 0 or current_value is None:
             twr.append(cumulative_multiplier - 1.0)
             continue

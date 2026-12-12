@@ -10,15 +10,21 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 # Intentional baseline: lowering a value is encouraged after a focused extraction.
 MAX_LINES = {
-    "src/financetracker/tracker/app.py": 250,
-    "src/financetracker/bot/services.py": 142,
-    "src/financetracker/bot/jobs.py": 178,
-    "src/financetracker/bot/queries.py": 1262,
-    "src/financetracker/bot/scheduled_jobs.py": 994,
-    "src/financetracker/bot/summary_service.py": 1016,
-    "src/financetracker/reporting/report_render.py": 100,
-    "src/financetracker/reporting/report_payload.py": 508,
-    "src/financetracker/reporting/report_html.py": 1037,
+    "src/financetracker/tracker/app.py": 233,
+    "src/financetracker/bot/services.py": 72,
+    "src/financetracker/bot/jobs.py": 174,
+    "src/financetracker/bot/queries.py": 275,
+    "src/financetracker/bot/scheduled_jobs.py": 804,
+    "src/financetracker/bot/summary_service.py": 666,
+    "src/financetracker/reporting/report_render.py": 83,
+    "src/financetracker/reporting/report_payload.py": 486,
+    "src/financetracker/reporting/report_html.py": 1019,
+    "src/financetracker/bot/charts.py": 972,
+    "src/financetracker/bot/dataset.py": 650,
+    "src/financetracker/bot/runtime.py": 641,
+    "src/financetracker/reporting/repository.py": 85,
+    "src/financetracker/tracker/snapshot_sync.py": 182,
+    "src/financetracker/tracker/operations_sync.py": 302,
 }
 
 

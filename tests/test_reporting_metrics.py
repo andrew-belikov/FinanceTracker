@@ -1,11 +1,11 @@
-import ast
-import os
 import unittest
-from copy import deepcopy
-from datetime import date, datetime, timezone
-from pathlib import Path
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, timezone, timedelta
+from unittest import mock
 
+from financetracker.bot import performance_service
+from financetracker.reporting import repository
+
+from financetracker.bot.performance_service import build_net_external_flow_by_day, build_xirr_external_cashflows
 from financetracker.domain.performance import (
     compute_period_delta_excluding_external_flow,
     compute_twr_series,
@@ -15,81 +15,9 @@ from financetracker.domain.performance import (
 from financetracker.bot import reporting_account
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PERFORMANCE_SERVICE_FILE = PROJECT_ROOT / "src" / "financetracker" / "bot" / "performance_service.py"
-RUNTIME_FILE = PROJECT_ROOT / "src" / "financetracker" / "bot" / "runtime.py"
-
-def load_selected_symbols(file_path: Path, wanted_assignments: set[str], wanted_functions: set[str], namespace=None):
-    module_ast = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
-    selected_nodes = []
-    for node in module_ast.body:
-        if isinstance(node, ast.Assign):
-            target_names = {
-                target.id
-                for target in node.targets
-                if isinstance(target, ast.Name)
-            }
-            if target_names & wanted_assignments:
-                selected_nodes.append(node)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id in wanted_assignments:
-                selected_nodes.append(node)
-        elif isinstance(node, ast.FunctionDef) and node.name in wanted_functions:
-            copied = deepcopy(node)
-            copied.returns = None
-            for arg in copied.args.args:
-                arg.annotation = None
-            for arg in copied.args.kwonlyargs:
-                arg.annotation = None
-            selected_nodes.append(copied)
-
-    loaded_namespace = {} if namespace is None else namespace
-    isolated_module = ast.Module(body=selected_nodes, type_ignores=[])
-    code = compile(isolated_module, filename=str(file_path), mode="exec")
-    exec(code, loaded_namespace)
-    return loaded_namespace
-
-
-def load_symbols():
-    shared_namespace = {
-        "os": os,
-        "TZ": ZoneInfo("Europe/Moscow"),
-        "utc_to_local_date": lambda value, zone: (
-            value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
-        ).astimezone(zone).date(),
-    }
-    exec("from datetime import date, datetime, timezone\n", shared_namespace)
-    shared_namespace["text"] = lambda sql: sql
-    load_selected_symbols(
-        RUNTIME_FILE,
-        {
-            "DEPOSIT_OPERATION_TYPES",
-            "WITHDRAWAL_OPERATION_TYPES",
-            "IIS_TAX_DEDUCTION_CATEGORY",
-            "TINKOFF_ACCOUNT_ID",
-        },
-        {
-            "to_local_market_date",
-        },
-        namespace=shared_namespace,
-    )
-    return load_selected_symbols(
-        PERFORMANCE_SERVICE_FILE,
-        set(),
-        {
-            "build_net_external_flow_by_day",
-            "build_xirr_external_cashflows",
-        },
-        namespace=shared_namespace,
-    )
-
-
-SYMBOLS = load_symbols()
 normalize_reporting_account_id = reporting_account.normalize_reporting_account_id
 choose_reporting_account_id = reporting_account.choose_reporting_account_id
 resolve_reporting_account_id = reporting_account.resolve_reporting_account_id
-build_net_external_flow_by_day = SYMBOLS["build_net_external_flow_by_day"]
-build_xirr_external_cashflows = SYMBOLS["build_xirr_external_cashflows"]
 
 
 class FakeResult:
@@ -144,6 +72,41 @@ class ReportingAccountResolutionTests(unittest.TestCase):
 
 
 class TWRComputationTests(unittest.TestCase):
+    def test_exact_snapshot_boundary_is_shared_by_xirr_twr_and_reporter(self):
+        start = datetime(2025, 6, 1, 8, tzinfo=timezone.utc)
+        end = datetime(2026, 6, 1, 8, tzinfo=timezone.utc)
+        snapshots = [
+            {"snapshot_date": start.date(), "snapshot_at": start, "total_value": 1000},
+            {"snapshot_date": end.date(), "snapshot_at": end, "total_value": 1250},
+        ]
+        operations = [
+            {"date": dt, "operation_type": "OPERATION_TYPE_INPUT", "amount": amount}
+            for dt, amount in [
+                (start, 1000), (end - timedelta(seconds=1), 100), (end, 50),
+                (end + timedelta(seconds=1), 500), (end + timedelta(days=1), 600),
+            ]
+        ]
+        operations.append({"date": end, "operation_type": "OPERATION_TYPE_INPUT", "amount": 10,
+                           "cashflow_category": "iis_tax_deduction"})
+        with (
+            mock.patch.object(performance_service, "get_portfolio_timeseries", return_value=snapshots),
+            mock.patch.object(performance_service, "get_external_cashflows_raw", return_value=operations) as flows,
+            mock.patch.object(repository, "get_portfolio_timeseries_agg_by_date", return_value=snapshots),
+            mock.patch.object(repository, "get_external_cashflows_raw", return_value=operations),
+        ):
+            series, (xirr, projected, _) = performance_service.portfolio_performance(None, "acc")
+            flows.assert_called_once()
+            self.assertEqual(series, repository.compute_twr_timeseries(None, "acc"))
+            self.assertAlmostEqual(series[-1][-1], 0.1)
+            self.assertAlmostEqual(xirr, 0.1)
+            self.assertAlmostEqual(projected, 1250 * 1.1 ** (213 / 365), places=5)
+            later = end + timedelta(hours=1)
+            snapshots.append({"snapshot_date": date(2026, 6, 2), "snapshot_at": later, "total_value": 1750})
+            self.assertAlmostEqual(repository.compute_twr_timeseries(None, "acc")[-1][-1], 0.1)
+            self.assertEqual([x[1] for x in build_xirr_external_cashflows(operations, through=later)],
+                             [-1000, -100, -50, -500])
+
+
     def test_compute_twr_series_neutralizes_single_deposit(self):
         rows = [
             {"snapshot_date": date(2026, 1, 1), "total_value": 100.0},

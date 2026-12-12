@@ -1,7 +1,7 @@
 import json
 import unittest
 from contextlib import ExitStack
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -13,7 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 
-from financetracker.reporting import report_payload  # noqa: E402
+from financetracker.reporting import report_payload, report_html  # noqa: E402
 from financetracker.reporting.payload_activity import (  # noqa: E402
     build_operations_top,
     normalize_realized_rows,
@@ -30,7 +30,9 @@ from financetracker.reporting.payload_ai_input import build_monthly_ai_input  # 
 
 
 class FakeSession:
-    pass
+    def execute(self, statement):
+        if str(statement) != "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY":
+            raise AssertionError(f"Unexpected query: {statement}")
 
 
 class ReportPayloadHelpersTests(unittest.TestCase):
@@ -205,16 +207,21 @@ class ReportPayloadHelpersTests(unittest.TestCase):
 
 
 class MonthlyReportPayloadBuilderTests(unittest.TestCase):
-    def _build_payload(self, *, tax_refunds=Decimal("0")):
+    def _build_payload(
+        self, *, tax_refunds=Decimal("0"), extra_operations=(), extra_income=(),
+        missing_day=None, switched_currency=None, use_prior=True, no_income=False,
+    ):
         fake_session = FakeSession()
         start_snapshot = {
             "id": 10,
+            "currency": "RUB",
             "snapshot_date": date(2026, 3, 31),
             "snapshot_at": datetime(2026, 3, 31, 18, tzinfo=timezone.utc),
             "total_value": Decimal("10000"),
         }
         end_snapshot = {
             "id": 30,
+            "currency": "RUB",
             "snapshot_date": date(2026, 4, 30),
             "snapshot_at": datetime(2026, 4, 30, 18, tzinfo=timezone.utc),
             "total_value": Decimal("11150"),
@@ -526,6 +533,19 @@ class MonthlyReportPayloadBuilderTests(unittest.TestCase):
             },
         ]
 
+        operations_rows.extend(extra_operations)
+        income_rows.extend(extra_income)
+        if no_income:
+            income_rows.clear()
+        if not use_prior:
+            start_snapshot = None
+        if switched_currency:
+            end_positions[0]["currency"] = switched_currency
+        if missing_day is not None:
+            daily_rows[missing_day]["total_value"] = None
+            if missing_day == -1:
+                end_snapshot["total_value"] = None
+
         def positions_for_snapshot(_session, snapshot_id):
             if snapshot_id == 10:
                 return start_positions
@@ -533,7 +553,8 @@ class MonthlyReportPayloadBuilderTests(unittest.TestCase):
                 return end_positions
             raise AssertionError(f"unexpected snapshot_id: {snapshot_id}")
 
-        def deposits_for_period(_session, _account_id, start_dt, _end_dt):
+        def deposits_for_period(_session, _account_id, start_dt, _end_dt, *, currency):
+            self.assertEqual(currency, "RUB")
             if start_dt.month == 1:
                 return Decimal("15000")
             return Decimal("5000")
@@ -545,6 +566,9 @@ class MonthlyReportPayloadBuilderTests(unittest.TestCase):
             mock.patch.object(report_payload, "get_positions_for_snapshot", side_effect=positions_for_snapshot),
             mock.patch.object(report_payload, "get_asset_alias_rows", return_value=alias_rows),
             mock.patch.object(report_payload, "get_dataset_operations", return_value=operations_rows),
+            mock.patch.object(report_payload, "get_external_cashflows_raw", return_value=[
+                row for row in operations_rows if row["currency"] == "RUB"
+            ]),
             mock.patch.object(report_payload, "get_income_events_for_period", return_value=income_rows),
             mock.patch.object(report_payload, "get_instrument_eod_rows", return_value=instrument_eod_rows),
             mock.patch.object(
@@ -603,7 +627,8 @@ class MonthlyReportPayloadBuilderTests(unittest.TestCase):
             mock.patch.object(
                 report_payload,
                 "compute_income_by_asset_net",
-                return_value=([], Decimal("0")),
+                side_effect=None if no_income else AssertionError("unnecessary fallback query"),
+                return_value=([{"figi": "figi-bond1", "amount": Decimal("12")}], Decimal("12")),
             ),
             mock.patch.object(report_payload, "get_unrealized_at_period_end", return_value=Decimal("315")),
         ]
@@ -617,6 +642,77 @@ class MonthlyReportPayloadBuilderTests(unittest.TestCase):
                 month=4,
                 account_id="acc",
             )
+
+    def test_missing_valuation_never_turns_into_zero(self):
+        for index in (0, 1, -1):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "оценки портфеля"):
+                self._build_payload(missing_day=index)
+
+    def test_monthly_turnover_includes_post_valuation_flow_but_returns_do_not(self):
+        cutoff = datetime(2026, 4, 30, 18, tzinfo=timezone.utc)
+        late = {"date": cutoff + timedelta(seconds=1), "amount": Decimal("500"),
+                "operation_type": "OPERATION_TYPE_INPUT", "currency": "RUB"}
+        baseline = self._build_payload()
+        payload = self._build_payload(extra_operations=[late])
+        summary = payload["summary_metrics"]
+        self.assertEqual(summary["net_external_flow"], "5000")
+        self.assertEqual(summary["valuation_net_external_flow"], "4500")
+        self.assertEqual(summary["valuation_at"], cutoff.isoformat())
+        self.assertEqual(summary["valuation_pnl_abs"], "-3350")
+        self.assertIsNone(summary["period_pnl_abs"])
+        self.assertIsNone(summary["period_pnl_pct"])
+        for field in ("valuation_pnl_abs", "period_twr_pct", "best_day_pnl", "worst_day_pnl"):
+            self.assertEqual(summary[field], baseline["summary_metrics"][field])
+        self.assertEqual(payload["timeseries_daily"][-1]["valuation_day_pnl"], "950")
+        for text in (report_html.build_monthly_report_html(payload, charts={"performance": None}),
+                     str(build_monthly_ai_input(payload))):
+            self.assertIn("-3 350 ₽", text)
+            self.assertIn("30.04.2026", text)
+        early = self._build_payload(extra_operations=[{**late, "date": cutoff}])
+        self.assertEqual(early["summary_metrics"]["valuation_pnl_abs"], "-3850")
+        self.assertEqual(early["summary_metrics"]["period_pnl_abs"], "-3850")
+
+    def test_no_prior_snapshot_uses_first_observation_as_base(self):
+        payload = self._build_payload(use_prior=False)
+        self.assertEqual(payload["summary_metrics"]["valuation_net_external_flow"], "-500")
+        self.assertEqual(payload["summary_metrics"]["valuation_pnl_abs"], "1450")
+
+    def test_income_fallback_is_lazy_and_preserves_base_unit(self):
+        result = self._build_payload(no_income=True)["income_by_asset"]
+        self.assertEqual([(row["amount"], row["currency"]) for row in result], [("12", "RUB")])
+
+    def test_currency_switch_excludes_both_sides_of_position_change(self):
+        payload = self._build_payload(switched_currency="USD")
+        self.assertEqual(payload["data_quality"]["excluded_position_currencies"], ["USD"])
+        for section in ("positions_current", "positions_month_start", "instrument_eod_timeseries"):
+            self.assertNotIn("EQMX", [row["ticker"] for row in payload[section]])
+        self.assertIn("без курса (USD)", report_html.build_monthly_report_html(payload, charts={"performance": None}))
+
+    def test_nominal_income_and_operations_do_not_mix_units_in_html_or_ai(self):
+        event = {"figi": "figi-bond1", "event_type": "coupon", "event_date": date(2026, 4, 12)}
+        payload = self._build_payload(
+            extra_operations=[{"date": datetime(2026, 4, 29, tzinfo=timezone.utc), "amount": 1234,
+                               "operation_type": "OPERATION_TYPE_INPUT", "currency": "usd"}],
+            extra_income=[{**event, "currency": "RUB", "net_amount": 100},
+                          {**event, "currency": "usd", "net_amount": 9}],
+        )
+        self.assertEqual({row["currency"]: row["amount"] for row in payload["income_by_asset"]},
+                         {"RUB": "100", "USD": "9", "UNKNOWN": "128.60"})
+        for text in (report_html.build_monthly_report_html(payload, charts={"performance": None}),
+                     str(build_monthly_ai_input(payload))):
+            for amount in ("100.00 ₽", "9.00 USD", "1234.00 USD", "128.60 UNKNOWN"):
+                self.assertIn(amount, text)
+            self.assertNotIn("109.00 ₽", text)
+
+    def test_withholding_and_refund_on_one_day_are_not_netted(self):
+        event = {"figi": "figi-bond1", "event_type": "coupon", "event_date": date(2026, 4, 12),
+                 "currency": "RUB", "tax_amount": -6, "withheld_amount": 9, "refund_amount": 3,
+                 "net_amount": -6, "gross_amount": 0}
+        payload = self._build_payload(extra_income=[event])
+        last = payload["timeseries_daily"][-1]
+        self.assertEqual(last["income_taxes"], "9")
+        self.assertEqual(last["income_tax_refunds"], "3")
+        self.assertIn("Удержан налог (купон)", report_html.build_monthly_report_html(payload, charts={"performance": None}))
 
     def test_build_monthly_report_payload_returns_serialized_contract(self):
         payload = self._build_payload()

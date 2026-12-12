@@ -9,15 +9,15 @@ from typing import Any
 from financetracker.common.text_utils import has_mojibake
 from financetracker.domain.cashflows import (
     add_operation_cashflow_by_currency_day,
+    income_tax_components,
+    operation_cashflow,
     normalize_operation_currency,
 )
 from financetracker.domain.operations import (
     classify_operation_group,
-    is_income_event_backed_tax_operation,
 )
 from financetracker.reporting.payload_identity import build_asset_identity, pick_alias_row
 from financetracker.reporting.runtime import (
-    IIS_TAX_DEDUCTION_CATEGORY,
     normalize_decimal,
     to_iso_datetime,
     to_local_market_date,
@@ -52,31 +52,7 @@ def build_operations_month_data(
             mojibake_detected_count += 1
 
         amount = normalize_decimal(row.get("amount"))
-        amount_abs = abs(amount)
-
-        cashflow_field: str | None = None
-        cashflow_amount = Decimal("0")
-        if local_date is not None:
-            if operation_group == "deposit" and row.get("cashflow_category") == IIS_TAX_DEDUCTION_CATEGORY:
-                cashflow_field = "iis_tax_deduction_income"
-                cashflow_amount = amount_abs
-            elif operation_group == "deposit":
-                cashflow_field = "deposits"
-                cashflow_amount = amount_abs
-            elif operation_group == "withdrawal":
-                cashflow_field = "withdrawals"
-                cashflow_amount = amount_abs
-            elif operation_group == "commission":
-                cashflow_field = "commissions"
-                cashflow_amount = amount_abs
-            elif operation_group == "income_tax" and not is_income_event_backed_tax_operation(row.get("operation_type")):
-                if amount < 0:
-                    cashflow_field = "operation_taxes"
-                    cashflow_amount = amount_abs
-                elif amount > 0:
-                    cashflow_field = "operation_tax_refunds"
-                    cashflow_amount = amount
-
+        cashflow_field, cashflow_amount = operation_cashflow(row, operation_group, amount)
         if local_date is not None and cashflow_field is not None:
             add_operation_cashflow_by_currency_day(
                 cashflows_by_currency_day,
@@ -101,7 +77,7 @@ def build_operations_month_data(
                 "ticker": identity["ticker"],
                 "name": identity["name"],
                 "amount": amount,
-                "currency": row.get("currency"),
+                "currency": normalize_operation_currency(row.get("currency")),
                 "price": normalize_decimal(row.get("price")),
                 "quantity": normalize_decimal(row.get("quantity")),
                 "commission": normalize_decimal(row.get("commission")),
@@ -152,12 +128,9 @@ def build_income_month_data(
 
         if currency == base_currency and base_currency != "UNKNOWN":
             income_net_by_day[event_date] = income_net_by_day.get(event_date, Decimal("0")) + net_amount
-            if tax_amount < 0:
-                income_tax_by_day[event_date] = income_tax_by_day.get(event_date, Decimal("0")) + abs(tax_amount)
-            elif tax_amount > 0:
-                income_tax_refunds_by_day[event_date] = (
-                    income_tax_refunds_by_day.get(event_date, Decimal("0")) + tax_amount
-                )
+            withheld, refunded = income_tax_components(row)
+            income_tax_by_day[event_date] = income_tax_by_day.get(event_date, Decimal(0)) + withheld
+            income_tax_refunds_by_day[event_date] = income_tax_refunds_by_day.get(event_date, Decimal(0)) + refunded
 
         normalized_rows.append(
             {
@@ -204,9 +177,10 @@ def normalize_realized_rows(
 def build_income_by_asset_rows(
     income_rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
     for row in income_rows:
-        key = (row["logical_asset_id"], row.get("event_type") or "income")
+        currency = normalize_operation_currency(row.get("currency"))
+        key = (row["logical_asset_id"], row.get("event_type") or "income", currency)
         item = grouped.setdefault(
             key,
             {
@@ -215,6 +189,7 @@ def build_income_by_asset_rows(
                 "ticker": row.get("ticker") or "",
                 "name": row.get("instrument_name") or row.get("figi") or row["logical_asset_id"],
                 "income_kind": row.get("event_type") or "income",
+                "currency": currency,
                 "amount": Decimal("0"),
             },
         )

@@ -2,87 +2,72 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import timezone
+
+from sqlalchemy import or_
+
+from financetracker.domain.assets import build_asset_alias_lookup
 
 from financetracker.common.time_utils import utc_now
 from financetracker.database.models import AssetAlias, Instrument
 
 
-def upsert_asset_alias(
-    session,
-    *,
-    asset_uid: str | None,
-    instrument_uid: str | None,
-    figi: str | None,
-    name: str | None,
-    seen_at: datetime | None,
-) -> None:
-    if not asset_uid:
+def upsert_operation_aliases(session, operations) -> None:
+    """Load alias and instrument metadata at most once per broker page."""
+    rows = [op for op in operations if op.asset_uid]
+    if not rows:
         return
+    figis = {op.figi for op in rows if op.figi}
+    instruments = {
+        row.figi: row for row in session.query(Instrument).filter(Instrument.figi.in_(figis))
+    } if figis else {}
+    aliases = {
+        (row.asset_uid, row.instrument_uid, row.figi): row
+        for row in session.query(AssetAlias).filter(AssetAlias.asset_uid.in_({op.asset_uid for op in rows}))
+    }
 
-    seen_at = seen_at or utc_now()
-    instrument = (
-        session.query(Instrument).filter(Instrument.figi == figi).one_or_none()
-        if figi
-        else None
-    )
-    ticker = instrument.ticker if instrument is not None else None
-    display_name = name or (instrument.name if instrument is not None else None) or figi or asset_uid
-    alias = (
-        session.query(AssetAlias)
-        .filter(
-            AssetAlias.asset_uid == asset_uid,
-            AssetAlias.instrument_uid == instrument_uid,
-            AssetAlias.figi == figi,
-        )
-        .one_or_none()
-    )
-    if alias is None:
-        session.add(
-            AssetAlias(
-                asset_uid=asset_uid,
-                instrument_uid=instrument_uid,
-                figi=figi,
-                ticker=ticker,
-                name=display_name,
-                first_seen_at=seen_at,
-                last_seen_at=seen_at,
+    def utc(value):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+    for op in rows:
+        instrument = instruments.get(op.figi)
+        ticker = instrument.ticker if instrument is not None else None
+        name = op.name or (instrument.name if instrument is not None else None) or op.figi or op.asset_uid
+        key = (op.asset_uid, op.instrument_uid, op.figi)
+        alias = aliases.get(key)
+        if alias is None:
+            aliases[key] = AssetAlias(
+                asset_uid=op.asset_uid, instrument_uid=op.instrument_uid, figi=op.figi,
+                ticker=ticker, name=name, first_seen_at=op.date, last_seen_at=op.date,
             )
-        )
+            session.add(aliases[key])
+            continue
+
+        alias.ticker = ticker or alias.ticker
+        alias.name = name
+        if utc(op.date) < utc(alias.first_seen_at):
+            alias.first_seen_at = op.date
+        if utc(op.date) > utc(alias.last_seen_at):
+            alias.last_seen_at = op.date
+        if session.is_modified(alias):
+            alias.updated_at = utc_now()
+
+
+def resolve_position_aliases(session, positions: list[dict]) -> None:
+    """Prefer instrument UID over FIGI and the most recently seen alias within each."""
+    missing = [pos for pos in positions if not pos["asset_uid"]]
+    if not missing:
         return
-
-    alias.ticker = ticker or alias.ticker
-    alias.name = display_name or alias.name
-    if seen_at < alias.first_seen_at:
-        alias.first_seen_at = seen_at
-    if seen_at > alias.last_seen_at:
-        alias.last_seen_at = seen_at
-    alias.updated_at = utc_now()
-
-
-def resolve_asset_uid_for_position(
-    session,
-    *,
-    asset_uid: str | None,
-    instrument_uid: str | None,
-    figi: str | None,
-) -> str | None:
-    if asset_uid:
-        return asset_uid
-
-    alias = None
-    if instrument_uid:
-        alias = (
-            session.query(AssetAlias)
-            .filter(AssetAlias.instrument_uid == instrument_uid)
-            .order_by(AssetAlias.last_seen_at.desc(), AssetAlias.id.desc())
-            .first()
-        )
-    if alias is None and figi:
-        alias = (
-            session.query(AssetAlias)
-            .filter(AssetAlias.figi == figi)
-            .order_by(AssetAlias.last_seen_at.desc(), AssetAlias.id.desc())
-            .first()
-        )
-    return alias.asset_uid if alias is not None else None
+    aliases = (
+        session.query(AssetAlias.asset_uid, AssetAlias.instrument_uid, AssetAlias.figi)
+        .filter(or_(
+            AssetAlias.instrument_uid.in_({pos["instrument_uid"] for pos in missing if pos["instrument_uid"]}),
+            AssetAlias.figi.in_({pos["figi"] for pos in missing}),
+        ))
+        .order_by(AssetAlias.last_seen_at.desc(), AssetAlias.id.desc())
+    )
+    by_uid, by_figi = build_asset_alias_lookup([row._asdict() for row in aliases])
+    for pos in missing:
+        alias = by_uid.get(pos["instrument_uid"]) or by_figi.get(pos["figi"])
+        if alias:
+            pos["asset_uid"] = alias["asset_uid"]

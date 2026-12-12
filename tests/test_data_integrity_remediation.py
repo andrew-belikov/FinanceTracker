@@ -477,7 +477,7 @@ class MigrationReadOnlyContractTests(unittest.TestCase):
 
     def test_p2_09_optional_income_queries_use_savepoint(self):
         source = (
-            PROJECT_ROOT / "src" / "financetracker" / "bot" / "queries.py"
+            PROJECT_ROOT / "src" / "financetracker" / "database" / "dataset.py"
         ).read_text(encoding="utf-8")
         self.assertIn("begin_nested()", source)
 

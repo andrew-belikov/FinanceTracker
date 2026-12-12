@@ -27,6 +27,7 @@ from financetracker.reporting.chart_style import (
     set_value_axis_limits,
 )
 from financetracker.reporting.formatting import display_rub, to_decimal
+from financetracker.reporting.payload_timeseries import day_result, find_best_and_worst_day
 
 
 logger = get_logger(__name__)
@@ -105,7 +106,7 @@ def _build_performance_chart(payload: dict[str, Any]) -> str | None:
 
     dates = [date.fromisoformat(row["date"]) for row in rows]
     portfolio_values = [float(to_decimal(row.get("portfolio_value"))) for row in rows]
-    day_pnl = [float(to_decimal(row.get("day_pnl"))) for row in rows]
+    day_pnl = [float(day_result(row)) for row in rows]
 
     fig, (ax_value, ax_flow) = plt.subplots(
         2,
@@ -162,27 +163,20 @@ def _build_performance_chart(payload: dict[str, Any]) -> str | None:
     ax_flow.set_ylabel("Дневной результат")
     ax_flow.margins(x=0.03, y=0.12)
     set_value_axis_limits(ax_flow, day_pnl, min_padding_ratio=0.18, flat_padding_ratio=0.08)
-    best_day_index = max(range(len(day_pnl)), key=day_pnl.__getitem__)
-    worst_day_index = min(range(len(day_pnl)), key=day_pnl.__getitem__)
-    if best_day_index != len(day_pnl) - 1:
+    best, worst = find_best_and_worst_day(rows)
+    for row, label, color, offset in (
+        (best, "Лучший день", "positive", 16),
+        (worst, "Худший день", "negative", -16),
+    ):
+        if row is None:
+            continue
+        day = date.fromisoformat(row["date"])
         _annotate_point(
-            ax_flow,
-            dates[best_day_index],
-            day_pnl[best_day_index],
-            f"Лучший день {display_rub(rows[best_day_index].get('day_pnl'), precision=0)}",
-            CHART_COLORS["positive"],
-            x_offset=-14,
-            y_offset=16,
-        )
-    if worst_day_index != len(day_pnl) - 1 and worst_day_index != best_day_index:
-        _annotate_point(
-            ax_flow,
-            dates[worst_day_index],
-            day_pnl[worst_day_index],
-            f"Просадка {display_rub(rows[worst_day_index].get('day_pnl'), precision=0)}",
-            CHART_COLORS["negative"],
-            x_offset=14,
-            y_offset=-16,
+            ax_flow, day, float(day_result(row)),
+            f"{label} {display_rub(day_result(row), precision=0)}",
+            CHART_COLORS[color],
+            x_offset=-14 if day >= dates[len(dates) // 2] else 14,
+            y_offset=offset,
         )
 
     tick_dates, tick_labels = build_date_ticks(dates, max_ticks=7)

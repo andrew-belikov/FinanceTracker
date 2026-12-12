@@ -18,13 +18,16 @@ class IntradayReplayTests(unittest.IsolatedAsyncioTestCase):
             (),
         )
         self.session = Mock()
+        self.ready = self.enterContext(patch(
+            "financetracker.bot.daily_report_repository.has_operations_through", return_value=True,
+        ))
 
     def _patches(self, day=None):
         return (
             patch.object(replay, "db_session", return_value=nullcontext(self.session)),
             patch.object(replay, "resolve_reporting_account_id", return_value="synthetic-account"),
             patch.object(replay, "get_intraday_day", return_value=day or self.day),
-            patch.object(replay, "_cash_events", return_value=[]),
+            patch("financetracker.bot.daily_report_repository.get_daily_report_events", return_value=[]),
             patch.object(replay, "TARGET_CHAT_IDS", {1, 2}),
         )
 
@@ -55,8 +58,19 @@ class IntradayReplayTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(await replay.replay_intraday_daily_push(self.report_date, send=True), 2)
         self.assertEqual([call.args[1] for call in message.await_args_list], [1, 2])
+        self.assertIn("Повторный расчёт", message.await_args_list[0].args[2])
         self.assertEqual(photo.await_count, 2)
         self.assertTrue(all(call.kwargs["parse_mode"] is None for call in message.await_args_list))
+        self.session.commit.assert_not_called()
+
+    async def test_partial_operations_prevent_even_manual_replay(self):
+        self.ready.return_value = False
+        for item in self._patches():
+            self.enterContext(item)
+        with patch.object(replay, "build_intraday_daily_push_chart") as render:
+            with self.assertRaisesRegex(ValueError, "Операции"):
+                await replay.replay_intraday_daily_push(self.report_date, send=True)
+        render.assert_not_called()
         self.session.commit.assert_not_called()
 
     async def test_missing_observations_stop_before_render_or_send(self):
