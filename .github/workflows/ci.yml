@@ -170,3 +170,4 @@ jobs:
           "${compose[@]}" run --rm migrate --check
           "${compose[@]}" exec -T -e REPORT_DEBUG_SAVE_HTML=false -e XDG_CACHE_HOME=/tmp/cache -e MPLCONFIGDIR=/tmp/matplotlib reporter python - < tests/check_report_pdf.py
           COMPOSE_FILE=compose.yml:compose.ci.yml bash tests/check_restore_drill.sh
+          bash tests/check_provider.sh

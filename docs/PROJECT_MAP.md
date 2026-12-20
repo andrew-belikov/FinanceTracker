@@ -34,6 +34,7 @@
 | `tracker` | T-Invest ingestion, normalization, reconciliation, scheduling и tracker health | Telegram и report rendering |
 | `bot` | Telegram UI, scheduling/delivery, bot-owned writes, charts и dataset export | Broker ingestion и PDF rendering implementation |
 | `reporting` | Monthly report read model, payload, narrative, charts, HTML/PDF и internal HTTP server | Telegram SDK и product writes |
+| `provider` | [Каталог, схемы и чтение](contracts/provider.md) для PersonalGateway | Запись, Telegram, сбор у брокера |
 | `xray` | VLESS parsing, Xray process lifecycle, SOCKS health/failover | Database и product data |
 
 `common` и `domain` — нижние независимые слои. Product packages могут
@@ -143,6 +144,7 @@
 
 | Console script | Python target | Lifecycle |
 |---|---|---|
+| `financetracker-provider` | `provider.server:main` | Отдельный внутренний HTTP-сервис в штатной выкладке |
 | `financetracker-migrate` | `tracker.migrate:main` | Одноразово перед application services |
 | `financetracker-tracker` | `tracker.cli:main` | Долгоживущий scheduler process |
 | `financetracker-bot` | `bot.cli:main` | Supervisor + Telegram child process |

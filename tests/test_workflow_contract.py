@@ -114,6 +114,18 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertLess(ROLLOUT.index("./scripts/predeploy_backup.sh"), ROLLOUT.index('up -d --no-deps'))
         self.assertLess(ROLLOUT.index('migrate --check'), ROLLOUT.index('up -d --no-deps'))
 
+    def test_optional_provider_uses_verified_image_and_rollback(self):
+        self.assertIn("PROVIDER_SECRETS:", DEPLOY_TEXT)
+        self.assertIn('if [[ -n "${PROVIDER_SECRETS:-}"', ROLLOUT)
+        self.assertIn('export PROVIDER_IMAGE="$TRACKER_IMAGE"', ROLLOUT)
+        self.assertIn('services+=("$provider")', ROLLOUT)
+        self.assertIn('export PROVIDER_IMAGE="${previous_images[$provider]}"', ROLLOUT)
+        self.assertIn('rm -fs "$provider"', ROLLOUT)
+        self.assertIn('ACTUAL_PROVIDER_IMAGE_ID', DEPLOY_TEXT)
+        self.assertLess(ROLLOUT.index('trap rollback_on_failure EXIT'), ROLLOUT.index('tests/check_provider.py'))
+        self.assertLess(ROLLOUT.index('tests/check_provider.py'), ROLLOUT.index('trap - EXIT INT TERM', ROLLOUT.index('tests/check_provider.py')))
+        self.assertIn("bash tests/check_provider.sh", CI_TEXT)
+
     def test_codeql_and_dependabot_cover_python_and_actions(self):
         dependabot = (PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
 

@@ -1,0 +1,42 @@
+# Optional overlay. Use the immutable tracker image, with an independent entrypoint.
+services:
+  financetracker-provider:
+    image: ${PROVIDER_IMAGE:?set PROVIDER_IMAGE}
+    entrypoint: ["financetracker-provider"]
+    user: "${PROVIDER_UID:-10001}:${PROVIDER_GID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 512m
+    environment:
+      APP_SERVICE: financetracker_provider
+      APP_ENV: ${APP_ENV:-dev}
+      DB_NAME: ${POSTGRES_DB}
+      TIMEZONE: ${TIMEZONE:-${SCHED_TZ:-Europe/Moscow}}
+      TINKOFF_ACCOUNT_ID: ${TINKOFF_ACCOUNT_ID:-auto}
+      PAYOUT_CALENDAR_HORIZON_DAYS: ${PAYOUT_CALENDAR_HORIZON_DAYS:-90}
+      PAYOUT_CALENDAR_TAX_RATE_PCT: ${PAYOUT_CALENDAR_TAX_RATE_PCT:-13}
+    volumes:
+      - type: bind
+        source: ${PROVIDER_SECRETS:?set PROVIDER_SECRETS}
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      default: {}
+      provider:
+        aliases: [ft-provider-listener]
+    healthcheck:
+      test: ["CMD", "financetracker-provider", "--healthcheck"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+networks:
+  provider:
+    name: ${PROVIDER_NETWORK:-personal-gateway-financetracker}
+    internal: true

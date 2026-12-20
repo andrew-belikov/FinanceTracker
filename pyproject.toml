@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 
 [project.scripts]
+financetracker-provider = "financetracker.provider.server:main"
 financetracker-tracker = "financetracker.tracker.cli:main"
 financetracker-bot = "financetracker.bot.cli:main"
 financetracker-reporter = "financetracker.reporting.cli:main"

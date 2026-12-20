@@ -42,6 +42,8 @@ flowchart LR
     API[T-Invest API] --> Tracker[tracker]
     Tracker --> DB[(PostgreSQL)]
     DB --> Bot[Telegram bot]
+    DB -->|SELECT| Provider[financetracker-provider]
+    Gateway[PersonalGateway] -. HTTP .-> Provider
     DB --> Reporter[PDF reporter]
     Bot --> Reporter
     Reporter -. опционально .-> Ollama[Ollama]
@@ -50,6 +52,7 @@ flowchart LR
 
 Система запускается одним Docker Compose-стеком:
 
+- [`financetracker-provider`](docs/contracts/provider.md) опционально отдаёт пять методов для чтения портфеля по внутреннему HTTP без доступа к брокеру и Telegram. После подготовки доступа запускается штатным Deploy.
 - `tracker` получает данные T‑Invest и сохраняет снапшоты и операции;
   Пустой ответ с нулевой оценкой перепроверяется перед записью снапшота.
 - `bot` формирует отчёты, отвечает на команды и запускает рассылки;
