@@ -4,7 +4,7 @@
 - **Статус:** active
 - **Владелец:** `financetracker.database`
 - **Writers:** `tracker`, migration runner, bot delivery/lease repositories
-- **Readers:** `bot`, `reporter`, health/readiness checks
+- **Readers:** `financetracker-provider`, `bot`, `reporter`, health/readiness checks
 - **Исполняемый контракт:** `src/financetracker/database/schema_manifest.py`
 - **DDL source:** ordered forward migrations in `migrations/`
 

@@ -48,6 +48,36 @@ for service in "${services[@]}"; do
   previous_images[$service]="$(docker inspect --format '{{.Image}}' "$container_id")"
 done
 
+provider=financetracker-provider
+provider_enabled=false
+if [[ -n "${PROVIDER_SECRETS:-}" && -e "$PROVIDER_SECRETS" ]]; then
+  provider_enabled=true
+  export PROVIDER_UID="$(id -u)" PROVIDER_GID="$(id -g)"
+  test "$PROVIDER_UID" != 0
+  test ! -L "$PROVIDER_SECRETS"
+  test "$(stat -c '%u:%a' "$PROVIDER_SECRETS")" = "$PROVIDER_UID:700"
+  for name in bearer password references; do
+    file="$PROVIDER_SECRETS/$name"
+    test -f "$file" && test -s "$file" || exit 1
+    test ! -L "$file"
+    test "$(stat -c '%u:%a' "$file")" = "$PROVIDER_UID:600"
+  done
+  export PROVIDER_IMAGE="$TRACKER_IMAGE" PROVIDER_NETWORK=personal-gateway-financetracker
+  export COMPOSE_FILE="${COMPOSE_FILE:-$PWD/compose.yml}:$PWD/compose.provider.yml"
+  "${compose[@]}" config --quiet
+  current="$("${compose[@]}" ps --all --quiet "$provider")"
+  if [[ -n "$current" ]]; then
+    test "$(docker inspect --format '{{.State.Running}}' "$current")" = true
+    previous_images[$provider]="$(docker inspect --format '{{.Image}}' "$current")"
+  fi
+  services+=("$provider")
+  image_ids[$provider]="$PROVIDER_IMAGE"
+elif [[ -n "${PROVIDER_SECRETS:-}" ]]; then
+  active="$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --filter "label=com.docker.compose.service=$provider")"
+  test -z "$active" || { echo "Running provider has no secret directory" >&2; exit 1; }
+fi
+
 RESTORE_POSTGRES_IMAGE="$db_image_id" ./scripts/predeploy_backup.sh
 assert_current_main
 
@@ -70,6 +100,13 @@ rollback_on_failure() {
     export REPORTER_IMAGE="${previous_images[reporter]}" XRAY_CLIENT_IMAGE="${previous_images[xray-client]}"
     for ((i=${#changed[@]}-1; i>=0; i--)); do
       service="${changed[i]}"
+      if [[ "$service" = "$provider" ]]; then
+        if [[ -z "${previous_images[$provider]:-}" ]]; then
+          "${compose[@]}" rm -fs "$provider" || echo 'Provider cleanup failed' >&2
+          continue
+        fi
+        export PROVIDER_IMAGE="${previous_images[$provider]}"
+      fi
       if up_service "$service" && test "$(docker inspect --format '{{.Image}}' "$(running_container "$service")")" = "${previous_images[$service]}"; then
         printf 'Restored previous image for %s\n' "$service"
       else
@@ -100,7 +137,17 @@ check_image_id="$(docker inspect --format '{{.Image}}' "$check_name")"
 test "$check_image_id" = "$TRACKER_IMAGE"
 docker rm "$check_name" >/dev/null
 
+if [[ "$provider_enabled" = true ]]; then
+  bindings="$(docker port "$(running_container "$provider")")"
+  test -z "$bindings"
+  test "$(docker network inspect -f '{{.Internal}}' "$PROVIDER_NETWORK")" = true
+  docker run --rm -i --pull never --network "$PROVIDER_NETWORK" \
+    --user "$PROVIDER_UID:$PROVIDER_GID" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -v "$PROVIDER_SECRETS/bearer:/run/secrets/bearer:ro" --entrypoint python "$PROVIDER_IMAGE" - < tests/check_provider.py
+fi
+
 {
+  printf 'ACTUAL_PROVIDER_IMAGE_ID=%s\n' "${image_ids[$provider]:-disabled}"
   printf 'ACTUAL_BOT_IMAGE_ID=%s\n' "$BOT_IMAGE"
   printf 'ACTUAL_TRACKER_IMAGE_ID=%s\n' "$TRACKER_IMAGE"
   printf 'ACTUAL_REPORTER_IMAGE_ID=%s\n' "$REPORTER_IMAGE"

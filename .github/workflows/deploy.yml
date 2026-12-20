@@ -118,6 +118,7 @@ jobs:
           TRACKER_IMAGE: financetracker-tracker:git-${{ github.event.workflow_run.head_sha }}
           REPORTER_IMAGE: financetracker-reporter:git-${{ github.event.workflow_run.head_sha }}
           XRAY_CLIENT_IMAGE: financetracker-xray-client:git-${{ github.event.workflow_run.head_sha }}
+          PROVIDER_SECRETS: /home/andrey/.financetracker-provider
           BACKUP_DIR: ${{ vars.FINANCETRACKER_BACKUP_DIR }}
         run: |
           cd "$DEPLOY_DIR"
@@ -139,6 +140,7 @@ jobs:
             printf -- '- Image `%s`: `%s`\n' "$TRACKER_IMAGE" "$ACTUAL_TRACKER_IMAGE_ID"
             printf -- '- Image `%s`: `%s`\n' "$REPORTER_IMAGE" "$ACTUAL_REPORTER_IMAGE_ID"
             printf -- '- Image `%s`: `%s`\n' "$XRAY_CLIENT_IMAGE" "$ACTUAL_XRAY_CLIENT_IMAGE_ID"
+            printf -- '- financetracker-provider: `%s`\n' "$ACTUAL_PROVIDER_IMAGE_ID"
             printf -- '- Migrate image: `%s`\n' "$ACTUAL_MIGRATE_IMAGE_ID"
           } >> "$GITHUB_STEP_SUMMARY"
 

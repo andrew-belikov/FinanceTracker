@@ -62,6 +62,11 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assert_package_does_not_import("common", forbidden)
         self.assert_package_does_not_import("domain", forbidden)
 
+    def test_provider_is_independent_of_application_processes(self):
+        for package in ("tracker","bot","reporting","xray","common","database","domain","config"):
+            self.assert_package_does_not_import(package, ("financetracker.provider",))
+        self.assert_package_does_not_import("provider", ("financetracker.bot", "financetracker.tracker", "financetracker.reporting", "financetracker.xray"))
+
     def test_product_packages_are_peer_independent(self):
         self.assert_package_does_not_import("tracker", ("financetracker.bot", "financetracker.reporting"))
         self.assert_package_does_not_import("reporting", ("financetracker.bot", "financetracker.tracker"))

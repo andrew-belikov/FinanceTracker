@@ -10,7 +10,7 @@
 FinanceTracker — модульный Python-монолит, который поставляется как один
 installable package `financetracker`, но запускается несколькими изолированными
 процессами. Процессы не разделяют память: интеграция идёт через PostgreSQL и
-один внутренний HTTP API. Docker Compose задаёт production topology и порядок
+внутренние HTTP API. Docker Compose задаёт production topology и порядок
 старта.
 
 ```text
@@ -49,6 +49,7 @@ T-Invest API
 | `tracker` | `financetracker-tracker` | Выбор брокерского счёта, загрузка портфеля/операций/выплат из T-Invest, нормализация и запись снапшотов | Исходящий HTTPS к T-Invest; читает и пишет PostgreSQL |
 | `bot` | `financetracker-bot` | Telegram-команды, плановые отчёты и уведомления, dataset export, управление целями ребалансировки | Telegram long polling; читает product data, пишет bot-owned state; вызывает `reporter` |
 | `reporter` | `financetracker-reporter` | Сбор monthly payload, narrative, графиков, HTML и PDF | Read-only product queries к PostgreSQL; внутренний HTTP; опциональный Ollama |
+| `financetracker-provider` | `financetracker-provider` | [Чтение портфеля](contracts/provider.md) | Отдельная роль PostgreSQL и внутренняя сеть PersonalGateway |
 | `xray-client` | `financetracker-xray` | Локальный SOCKS5 endpoint для Telegram traffic, health probe и failover между VLESS routes | Не обращается к БД; единственный компонент в отдельной egress-сети proxy path |
 
 Канонические console scripts объявлены в
@@ -59,6 +60,7 @@ Dockerfiles (например,
 
 ## Границы процессов и сети
 
+- [Дополнение поставщика](../compose.provider.yml) использует основную сеть для доступа к БД. HTTP слушает только в отдельной сети `personal-gateway-financetracker`.
 - `db`, `migrate`, `tracker`, `bot` и `reporter` используют Compose default
   network для доступа к PostgreSQL. Database port не публикуется на host.
 - `bot` и `reporter` дополнительно подключены к internal network

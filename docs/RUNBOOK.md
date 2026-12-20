@@ -45,6 +45,8 @@ docker compose logs --tail=200 bot
 
 ## Обновление
 
+Для опционального [поставщика портфеля](contracts/provider.md) Deploy автоматически сверяет образ, запускает сервис и выполняет сетевую проверку после подготовки доступа. Не удалять сервис как отсутствующий в базовом файле Compose.
+
 Production deploy запускается автоматически после успешного workflow `CI` для
 `push` в `main`. Workflow `Deploy FinanceTracker`:
 
