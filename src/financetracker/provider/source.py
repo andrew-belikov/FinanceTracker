@@ -3,12 +3,21 @@
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 import os
 from zoneinfo import ZoneInfo
 
 import psycopg2
 from psycopg2.extras import DictCursor
+from psycopg2.sql import SQL
+
+from financetracker.common.time_utils import local_civil_bounds_to_utc
+from financetracker.domain.operations import (
+    INCOME_OPERATION_TYPES,
+    INCOME_OPERATION_TYPE_MAP,
+    INCOME_TAX_TYPES,
+)
 
 from financetracker.database.reporting_account import normalize_reporting_account_id
 from financetracker.domain.cashflows import normalize_operation_currency
@@ -48,6 +57,125 @@ def read(password, method, params):
         return load(cur, method, params)
 
 
+DAILY = SQL("""
+    SELECT id,snapshot_date,snapshot_at,currency,total_value,total_shares,total_bonds,
+           total_etf,total_currencies,total_futures,expected_yield
+    FROM portfolio_snapshots WHERE account_id=%s
+""")
+INTRADAY = SQL("""
+    SELECT id,snapshot_date,snapshot_at,currency,total_value
+    FROM intraday_portfolio_snapshots WHERE account_id=%s
+""")
+OPERATIONS = SQL("""
+    SELECT operation_id,parent_operation_id,operation_type,cashflow_category,state,
+           date,amount,currency,instrument_type,figi,instrument_uid,asset_uid,
+           price,commission,yield,accrued_int,quantity,quantity_done
+    FROM operations WHERE account_id=%s
+""")
+ORDER = SQL(" ORDER BY date,operation_id")
+
+
+def snapshots(rows, account, method, p, intraday):
+    latest = SQL(" ORDER BY snapshot_date DESC,snapshot_at DESC,id DESC LIMIT 1")
+    if method == "portfolio_snapshot":
+        if "date" not in p:
+            return rows(DAILY + latest, (account,))
+        found = rows(DAILY + SQL(" AND snapshot_date<=%s") + latest, (account, p["date"]))
+        if found and (str(found[0]["snapshot_date"]) == p["date"] or p.get("match") == "on_or_before"):
+            return found
+        # The reader uses this second row only to suggest a neighbouring date.
+        return found + rows(
+            DAILY + SQL(" AND snapshot_date>%s ORDER BY snapshot_date LIMIT 1"), (account, p["date"])
+        )
+    query = INTRADAY if intraday else DAILY
+    order = SQL(" ORDER BY snapshot_at,id")
+    if "from" not in p:
+        return rows(query + order, (account,))
+    prior = rows(query + SQL(" AND snapshot_date<%s") + latest, (account, p["from"]))
+    return prior + rows(
+        query + SQL(" AND snapshot_date BETWEEN %s AND %s") + order, (account, p["from"], p["to"])
+    )
+
+
+def day_bounds(first, last, zone):
+    if last == date.max or first == date.min:
+        # Keep inclusive civil dates representable at the ISO limits.
+        start = "-infinity" if first == date.min else datetime.combine(first, datetime.min.time(), zone)
+        end = (
+            "infinity"
+            if last == date.max
+            else datetime.combine(last + timedelta(days=1), datetime.min.time(), zone)
+        )
+        return start, end
+    return local_civil_bounds_to_utc(first, last + timedelta(days=1), zone)
+
+
+def operations(rows, account, db, method, p):
+    if "after_at" in p:
+        start, end = (datetime.fromisoformat(p[k]) for k in ("after_at", "through_at"))
+        scoped = rows(OPERATIONS + SQL(" AND date>%s AND date<=%s") + ORDER, (account, start, end))
+    elif "from" in p:
+        start, end = day_bounds(date.fromisoformat(p["from"]), date.fromisoformat(p["to"]), db.zone)
+        if method != "portfolio_operations":
+            # Never lose a late flow after the opening observation, including across gaps.
+            opening = [s["snapshot_at"] for s in db.snapshots if str(s["snapshot_date"]) < p["from"]]
+            if db.baseline:
+                opening.append(db.baseline["snapshot_at"])
+            if opening:
+                start = max(opening)
+        scoped = rows(OPERATIONS + SQL(" AND date>=%s AND date<%s") + ORDER, (account, start, end))
+    else:
+        return rows(OPERATIONS + ORDER, (account,))
+    # Linked taxes or the parent of a fee can fall outside the requested window.
+    # These rows provide context only. Readers still apply the original interval.
+    ids = {r["operation_id"] for r in scoped}
+    parents = {r["parent_operation_id"] for r in scoped if r["parent_operation_id"]} - ids
+    payouts = (
+        [r for r in scoped if r["operation_type"] in INCOME_OPERATION_TYPES]
+        if method == "portfolio_operations"
+        else []
+    )
+    if not parents and not payouts:
+        return scoped
+    clauses = []
+    args = [account]
+    if parents:
+        # A refund can point to a tax that itself points to a payout. UNION
+        # visits each account-scoped link once, including malformed cycles.
+        clauses.append(
+            SQL("""operation_id IN (
+            WITH RECURSIVE linked AS (
+                SELECT operation_id,parent_operation_id FROM operations
+                WHERE account_id=%s AND operation_id=ANY(%s)
+                UNION
+                SELECT o.operation_id,o.parent_operation_id
+                FROM operations o JOIN linked l ON o.operation_id=l.parent_operation_id
+                WHERE o.account_id=%s
+            )
+            SELECT operation_id FROM linked
+        )""")
+        )
+        args.extend((account, sorted(parents), account))
+    if payouts:
+        clauses.append(SQL("(parent_operation_id=ANY(%s) AND operation_type=ANY(%s))"))
+        args.extend(([r["operation_id"] for r in payouts], sorted(INCOME_TAX_TYPES)))
+        if "after_at" in p:
+            # Complete only the two boundary days for local income grouping.
+            days = {s.astimezone(db.zone).date() for s in (start, end)}
+            for day in sorted(days):
+                clauses.append(SQL("(date>=%s AND date<%s AND operation_type=ANY(%s))"))
+                args.extend(
+                    (
+                        *day_bounds(day, day, db.zone),
+                        list(INCOME_OPERATION_TYPE_MAP),
+                    )
+                )
+    extra = rows(OPERATIONS + SQL(" AND (") + SQL(" OR ").join(clauses) + SQL(")"), args)
+    scoped.extend(r for r in extra if r["operation_id"] not in ids)
+    scoped.sort(key=lambda r: (r["date"], r["operation_id"]))
+    return scoped
+
+
 def load(cur, method, params):
     account = normalize_reporting_account_id(os.getenv("TINKOFF_ACCOUNT_ID"))
     if not account:
@@ -71,19 +199,7 @@ def load(cur, method, params):
 
     intraday = params.get("interval") == "intraday"
     if method in ("portfolio_history", "portfolio_performance", "portfolio_snapshot"):
-        db.snapshots = rows(
-            """
-            SELECT id,snapshot_date,snapshot_at,currency,total_value
-            FROM intraday_portfolio_snapshots WHERE account_id=%s ORDER BY snapshot_at,id
-        """
-            if intraday
-            else """
-            SELECT id,snapshot_date,snapshot_at,currency,total_value,total_shares,total_bonds,
-                   total_etf,total_currencies,total_futures,expected_yield
-            FROM portfolio_snapshots WHERE account_id=%s ORDER BY snapshot_at,id
-        """,
-            (account,),
-        )
+        db.snapshots = snapshots(rows, account, method, params, intraday)
         if intraday and "assets" not in params:
             day = params.get("from") or (db.snapshots[0]["snapshot_date"] if db.snapshots else None)
             prior = rows(
@@ -97,28 +213,22 @@ def load(cur, method, params):
                 db.baseline = prior[0]
                 db.baseline["currency"] = normalize_operation_currency(db.baseline["currency"])
         if method != "portfolio_history" or "assets" in params:
-            ids = [
-                s["id"]
-                for s in db.snapshots
-                if not params.get("date") or str(s["snapshot_date"]) <= params["date"]
-            ]
+            points = db.snapshots
             if method == "portfolio_snapshot":
-                ids = ids[-1:]
+                points = [
+                    s for s in points if not params.get("date") or str(s["snapshot_date"]) <= params["date"]
+                ]
             elif method == "portfolio_performance":
-                # Attribution needs holdings at the opening and closing marks only.
-                candidates = [
-                    s for s in db.snapshots if "to" not in params or str(s["snapshot_date"]) <= params["to"]
-                ]
-                if "from" in params:
-                    previous = [s for s in candidates if str(s["snapshot_date"]) < params["from"]]
-                    candidates = previous[-1:] + candidates[len(previous) :]
-                ids = [s["id"] for s in candidates[:1] + candidates[-1:]]
-                if params.get("view") == "by_month":
-                    ids.extend({str(s["snapshot_date"])[:7]: s["id"] for s in candidates}.values())
+                # The period query already includes the opening observation.
+                monthly = (
+                    {str(s["snapshot_date"])[:7]: s for s in points}
+                    if params.get("view") == "by_month"
+                    else {}
+                )
+                points = points[:1] + list(monthly.values()) + points[-1:]
             elif "from" in params:
-                ids = [
-                    s["id"] for s in db.snapshots if params["from"] <= str(s["snapshot_date"]) <= params["to"]
-                ]
+                points = [s for s in points if str(s["snapshot_date"]) >= params["from"]]
+            ids = [s["id"] for s in points]
             for row in rows(
                 """
                 SELECT id,snapshot_id,figi,instrument_uid,asset_uid,ticker,name,instrument_type,
@@ -141,15 +251,7 @@ def load(cur, method, params):
         cur.execute("SELECT synced_through FROM operation_sync WHERE account_id=%s", (account,))
         sync = cur.fetchone()
         db.synced = sync[0] if sync else None
-        db.operations = rows(
-            """
-            SELECT operation_id,parent_operation_id,operation_type,cashflow_category,state,
-                   date,amount,currency,instrument_type,figi,instrument_uid,asset_uid,
-                   price,commission,yield,accrued_int,quantity,quantity_done
-            FROM operations WHERE account_id=%s ORDER BY date,operation_id
-        """,
-            (account,),
-        )
+        db.operations = operations(rows, account, db, method, params)
     if method == "portfolio_calendar":
         db.eligible = rows(
             """
@@ -170,7 +272,20 @@ def load(cur, method, params):
         """,
             (account,),
         )
-    if method != "portfolio_history" or "assets" in params:
+    # A complete, unfiltered snapshot has its own identity and display metadata.
+    # Historical lookup remains necessary for ambiguous tickers and closed issues.
+    needs_directory = "assets" in params or method != "portfolio_history"
+    if method == "portfolio_snapshot" and "assets" not in params:
+        needs_directory = any(
+            not all(r.get(k) for k in ("asset_uid", "name", "ticker", "instrument_type"))
+            for group in db.positions.values()
+            for r in group
+        )
+    if method == "portfolio_operations" and "assets" not in params:
+        needs_directory = any(
+            r.get("asset_uid") or r.get("instrument_uid") or r.get("figi") for r in db.operations
+        )
+    if needs_directory:
         db.aliases = rows(
             """
             SELECT DISTINCT p.asset_uid,p.instrument_uid,p.figi,p.ticker,p.name
@@ -188,10 +303,28 @@ def load(cur, method, params):
         """,
             (account,),
         )
+        # Older operations can supply the class of an issue even outside the
+        # requested period. Fetch only the first known class per identity.
+        if ("from" in params or "after_at" in params) and (
+            method == "portfolio_performance"
+            or method == "portfolio_operations"
+            and any(not r.get("instrument_type") for r in db.operations)
+        ):
+            db.aliases += rows(
+                """
+                SELECT asset_uid,instrument_uid,figi,instrument_type FROM (
+                    SELECT DISTINCT ON (asset_uid,instrument_uid,figi)
+                        asset_uid,instrument_uid,figi,instrument_type,date,operation_id
+                    FROM operations WHERE account_id=%s AND instrument_type IS NOT NULL AND instrument_type<>''
+                    ORDER BY asset_uid,instrument_uid,figi,date,operation_id
+                ) first_class ORDER BY date,operation_id
+            """,
+                (account,),
+            )
         # Restrict the global alias directory to issues observed on this account.
         known = db.aliases + db.calendar
         uids, instruments, figis = (
-            [r[k] for r in known if r.get(k)] for k in ("asset_uid", "instrument_uid", "figi")
+            sorted({r[k] for r in known if r.get(k)}) for k in ("asset_uid", "instrument_uid", "figi")
         )
         db.aliases = (
             rows(

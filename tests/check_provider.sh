@@ -78,6 +78,59 @@ probe 100.00
 [[ "$(echo 'SELECT total_value FROM portfolio_snapshots' | sql)" == 100.00 ]]
 echo "UPDATE portfolio_snapshots SET total_value=125 WHERE account_id='demo'" | sql
 probe 125.00
+# Regression checks for SQL bounds under the actual column grants.
+sql <<'SQL'
+INSERT INTO portfolio_snapshots(account_id,snapshot_date,snapshot_at,currency,total_value)
+VALUES ('demo','2024-12-30','2024-12-30 16:00Z','RUB',100),
+       ('demo','2025-01-01','2025-01-01 16:00Z','RUB',125);
+INSERT INTO operations(account_id,operation_id,operation_type,state,date,amount,currency,figi,parent_operation_id)
+SELECT 'demo',id,'OPERATION_TYPE_'||kind,'OPERATION_STATE_EXECUTED',at_time::timestamptz,amount,'RUB',issue,parent
+FROM (VALUES ('base','INPUT','2024-12-30 16:00Z',300,NULL,NULL),
+             ('early','INPUT','2024-12-30 16:01Z',20,NULL,NULL),
+             ('pay','DIVIDEND','2024-12-31 21:00Z',100,'synthetic',NULL),
+             ('fee','BROKER_FEE','2025-01-01 16:00Z',-1,NULL,'pay'),
+             ('late','INPUT','2025-01-01 16:01Z',30,NULL,NULL),
+             ('tax','DIVIDEND_TAX','2025-01-02 12:00Z',-13,NULL,'pay'),
+             ('refund','TAX','2025-01-03 12:00Z',2,NULL,'tax'),
+             ('cycle-a','TAX','2025-01-04 12:00Z',1,NULL,'cycle-b'),
+             ('cycle-b','TAX','2025-01-05 12:00Z',1,NULL,'cycle-a'))
+ AS t(id,kind,at_time,amount,issue,parent);
+INSERT INTO operation_sync(account_id,synced_through) VALUES ('demo','2025-01-03 00:00Z');
+SQL
+docker exec -i "$id" python - <<'PY'
+from datetime import datetime,UTC
+from financetracker.provider.source import read
+from financetracker.provider.server import secret
+from financetracker.provider.protocol import execute
+from financetracker.provider.common import Fault
+period={"from":"2025-01-01","to":"2025-01-01"}
+def check(name,p):
+    method="portfolio_"+name
+    db=read(secret("password").decode(),method,p)
+    data,_,_=execute(method,p,db,b"test",datetime.now(UTC))
+    return db,data
+db,result=check("snapshot",{"date":"2025-01-01"})
+assert len(db.snapshots)==1 and result["value"]==125
+try:
+    check("snapshot",{"date":"2024-12-31"})
+except Fault as error:
+    assert error.code=="no_snapshot" and str(error.details["before"])=="2024-12-30" and str(error.details["after"])=="2025-01-01"
+else:
+    raise AssertionError
+db,result=check("performance",period)
+assert len(db.snapshots)==2 and result["profit"]==5 and result["deposits"]==20
+db,result=check("operations",period)
+assert len(db.operations)==4 and result["total_count"]==3 and result["items"][0]["net"]==87
+db,result=check("operations",dict(after_at="2025-01-01T15:00:00Z",through_at="2025-01-01T16:00:00Z",assets=["DEMO"]))
+assert len(db.operations)==2 and result["total_count"]==1 and result["items"][0]["amount"]==-1
+for day,n in (("2025-01-03",3),("2025-01-04",2)):
+    db,data=check("operations",{"from":day,"to":day,"assets":["DEMO"]})
+    assert len(db.operations)==n
+    if n==3:
+        assert data["total_count"]==1 and data["totals"][0]["amount"]==2
+    else:
+        assert data["total_count"]==0
+PY
 docker logs "$id" 2>&1 | python3 -c '
 import json,sys,pathlib
 for line in sys.stdin:

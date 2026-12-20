@@ -97,6 +97,37 @@ ASSET_INFO = " При ambiguous_asset повторите с asset_ref из candi
 PAGING = " Страница 50 строк по умолчанию. Повторите фильтры с cursor. Итоги по всей выборке."
 
 
+def schema_document(root):
+    """Share repeated field definitions inside this one Draft-07 document only."""
+    fields = {
+        "amount": MONEY,
+        "currency": CUR,
+        "percent": PCT,
+        "code": CODE,
+        "date": DAY,
+        "instant": TIME,
+        "boundary": DEC,
+        "magnitude": ABS_AMOUNT,
+        "components": SUMMARY["components"],
+        "flows": SUMMARY["flows"],
+    }
+    definitions = {}
+
+    def emit(node):
+        if isinstance(node, list):
+            return [emit(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        for name, field in fields.items():
+            if node is field:
+                if name not in definitions:
+                    definitions[name] = {k: emit(v) for k, v in node.items()}
+                return {"$ref": "#/definitions/" + name}
+        return {k: emit(v) for k, v in node.items()}
+
+    return dict(emit(root), definitions=definitions)
+
+
 @dataclass
 class Method:
     summary: str
@@ -126,14 +157,20 @@ class Method:
             },
             **{"from": nullable(DAY), "to": nullable(DAY)},
         )
-        outputs = [obj(**common, **fields) for fields in self.outputs]
+        output = obj(**common, **self.outputs[0])
+        if "view" in self.params:
+            # Summary is common to all views. A page is either complete or absent.
+            assets, months = self.outputs[1:]
+            output["properties"].update(assets)
+            output["properties"]["items"] = {"anyOf": [assets["items"], months["items"]]}
+            output["dependencies"] = {k: [other for other in assets if other != k] for k in assets}
         return dict(
             name=name,
             method_version=1,
             summary=self.summary,
             context=self.context + PAGING,
-            input_schema=schema,
-            output_schema=outputs[0] if len(outputs) == 1 else {"anyOf": outputs},
+            input_schema=schema_document(schema),
+            output_schema=schema_document(output),
             example_params=self.example,
         )
 
@@ -316,10 +353,8 @@ METHODS = {
         dict(**PAGE, **PERIOD, view=choice("summary", "by_asset", "by_month")),
         [
             SUMMARY,
-            page(
-                obj(**ASSET, currency=CUR, components=nullable(obj(**PARTS)), contribution=MONEY), **SUMMARY
-            ),
-            page(obj(month=string("Месяц YYYY-MM"), **SUMMARY), **SUMMARY),
+            page(obj(**ASSET, currency=CUR, components=nullable(obj(**PARTS)), contribution=MONEY)),
+            page(obj(month=string("Месяц YYYY-MM"), **SUMMARY)),
         ],
         {},
         performance,

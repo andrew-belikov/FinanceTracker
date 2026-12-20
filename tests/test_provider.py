@@ -117,6 +117,40 @@ class ProviderTests(TestCase):
             Draft7Validator(method["input_schema"]).validate(method["example_params"])
             self.read(row["name"][10:], method["example_params"])
 
+    def test_draft7_references_resolve_inside_each_schema(self):
+        for row in self.call({}, "capabilities")["data"]["methods"]:
+            desc = self.call(dict(method=row["name"]), "capabilities")["data"]
+            for key in ("input_schema", "output_schema"):
+                schema = desc[key]
+
+                def check(node):
+                    if isinstance(node, list):
+                        for child in node:
+                            check(child)
+                    if isinstance(node, dict):
+                        if "$ref" in node:
+                            self.assertEqual(list(node), ["$ref"])
+                            self.assertTrue(node["$ref"].startswith("#/definitions/"))
+                            self.assertIn(node["$ref"].split("/")[-1], schema["definitions"])
+                        for child in node.values():
+                            check(child)
+
+                check(schema)
+            validate = Draft7Validator(desc["input_schema"], format_checker=FormatChecker())
+            for bad in (
+                {"limit": 0},
+                {"limit": True},
+                {"unknown": 1},
+                {"from": "2025-02-31", "to": "2025-03-01"},
+            ):
+                self.assertFalse(validate.is_valid(bad))
+            if row["name"] == "portfolio_performance":
+                self.assertLess(len(json.dumps(desc, ensure_ascii=False).encode()), 12500)
+                output = Draft7Validator(desc["output_schema"])
+                data = self.read("performance")
+                self.assertFalse(output.is_valid(dict(data, items=[])))
+                self.assertFalse(output.is_valid(dict(data, opening=123)))
+
     def test_auth_validation_and_no_source_on_discovery(self):
         def fail(*args):
             raise psycopg2.OperationalError("private-payload")
