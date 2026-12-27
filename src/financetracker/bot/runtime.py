@@ -169,10 +169,8 @@ JOBQUEUE_SMOKE_TEST_ON_START = (
 )
 JOBQUEUE_SMOKE_TEST_DELAY_SECONDS = int(os.getenv("JOBQUEUE_SMOKE_TEST_DELAY_SECONDS", "20"))
 
-BOT_PROXY_ENABLED = (
-    os.getenv("BOT_PROXY_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
-)
-BOT_PROXY_ENDPOINT = os.getenv("BOT_PROXY_ENDPOINT", "socks5h://xray-client:1080").strip()
+BOT_PROXY_ENABLED = os.getenv("BOT_PROXY_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+BOT_PROXY_ENDPOINT = os.getenv("BOT_PROXY_ENDPOINT", "socks5h://vpn-financetracker:1080").strip()
 
 TELEGRAM_REQUEST_CONNECT_TIMEOUT_SECONDS = 20.0
 TELEGRAM_REQUEST_READ_TIMEOUT_SECONDS = 20.0
@@ -279,7 +277,9 @@ REPORTING_ACCOUNT_UNAVAILABLE_TEXT = (
 def resolve_telegram_proxy_url() -> str | None:
     if not BOT_PROXY_ENABLED:
         return None
-    return BOT_PROXY_ENDPOINT or None
+    if not BOT_PROXY_ENDPOINT:
+        raise ValueError("Enabled Telegram proxy requires a SOCKS endpoint")
+    return BOT_PROXY_ENDPOINT
 
 
 def build_telegram_request_kwargs(

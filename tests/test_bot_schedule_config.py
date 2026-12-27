@@ -64,7 +64,7 @@ def load_symbols():
             "PAYOUT_WEEKLY_HOUR": "10",
             "PAYOUT_WEEKLY_MINUTE": "0",
             "BOT_PROXY_ENABLED": "true",
-            "BOT_PROXY_ENDPOINT": "socks5h://xray-client:1080",
+            "BOT_PROXY_ENDPOINT": "socks5h://vpn-financetracker:1080",
         },
         clear=False,
     ):
@@ -163,12 +163,17 @@ class BotScheduleConfigTests(unittest.TestCase):
     def test_resolve_telegram_proxy_url_uses_proxy_env(self):
         self.assertEqual(
             self.symbols["resolve_telegram_proxy_url"](),
-            "socks5h://xray-client:1080",
+            "socks5h://vpn-financetracker:1080",
         )
+
+    def test_enabled_proxy_cannot_silently_switch_to_direct(self):
+        with mock.patch.dict(self.symbols, {"BOT_PROXY_ENDPOINT": ""}):
+            with self.assertRaises(ValueError):
+                self.symbols["resolve_telegram_proxy_url"]()
 
     def test_build_telegram_request_kwargs_sets_explicit_proxy_and_disables_trust_env(self):
         kwargs = self.symbols["build_telegram_request_kwargs"](
-            proxy_url="socks5h://xray-client:1080",
+            proxy_url="socks5h://vpn-financetracker:1080",
             connection_pool_size=2,
             connect_timeout=20.0,
             read_timeout=75.0,
@@ -176,7 +181,7 @@ class BotScheduleConfigTests(unittest.TestCase):
             pool_timeout=30.0,
         )
 
-        self.assertEqual(kwargs["proxy"], "socks5h://xray-client:1080")
+        self.assertEqual(kwargs["proxy"], "socks5h://vpn-financetracker:1080")
         self.assertEqual(kwargs["connection_pool_size"], 2)
         self.assertEqual(kwargs["read_timeout"], 75.0)
         self.assertEqual(kwargs["httpx_kwargs"], {"trust_env": False})
