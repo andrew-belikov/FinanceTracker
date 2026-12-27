@@ -92,7 +92,6 @@ jobs:
           BOT_IMAGE: financetracker-bot:git-${{ github.event.workflow_run.head_sha }}
           TRACKER_IMAGE: financetracker-tracker:git-${{ github.event.workflow_run.head_sha }}
           REPORTER_IMAGE: financetracker-reporter:git-${{ github.event.workflow_run.head_sha }}
-          XRAY_CLIENT_IMAGE: financetracker-xray-client:git-${{ github.event.workflow_run.head_sha }}
         run: |
           cd "$DEPLOY_DIR"
           test "$(git rev-parse HEAD)" = "$DEPLOY_SHA"
@@ -101,15 +100,13 @@ jobs:
           bot_image_id="$(docker image inspect --format '{{.Id}}' "$BOT_IMAGE")"
           tracker_image_id="$(docker image inspect --format '{{.Id}}' "$TRACKER_IMAGE")"
           reporter_image_id="$(docker image inspect --format '{{.Id}}' "$REPORTER_IMAGE")"
-          xray_client_image_id="$(docker image inspect --format '{{.Id}}' "$XRAY_CLIENT_IMAGE")"
-          for image_id in "$bot_image_id" "$tracker_image_id" "$reporter_image_id" "$xray_client_image_id"; do
+          for image_id in "$bot_image_id" "$tracker_image_id" "$reporter_image_id"; do
             printf '%s' "$image_id" | grep -Eq '^sha256:[0-9a-f]{64}$'
           done
           {
             printf 'EXPECTED_BOT_IMAGE_ID=%s\n' "$bot_image_id"
             printf 'EXPECTED_TRACKER_IMAGE_ID=%s\n' "$tracker_image_id"
             printf 'EXPECTED_REPORTER_IMAGE_ID=%s\n' "$reporter_image_id"
-            printf 'EXPECTED_XRAY_CLIENT_IMAGE_ID=%s\n' "$xray_client_image_id"
           } >> "$GITHUB_ENV"
 
       - name: Apply exact-SHA deploy
@@ -117,7 +114,6 @@ jobs:
           BOT_IMAGE: financetracker-bot:git-${{ github.event.workflow_run.head_sha }}
           TRACKER_IMAGE: financetracker-tracker:git-${{ github.event.workflow_run.head_sha }}
           REPORTER_IMAGE: financetracker-reporter:git-${{ github.event.workflow_run.head_sha }}
-          XRAY_CLIENT_IMAGE: financetracker-xray-client:git-${{ github.event.workflow_run.head_sha }}
           PROVIDER_SECRETS: /home/andrey/.financetracker-provider
           BACKUP_DIR: ${{ vars.FINANCETRACKER_BACKUP_DIR }}
         run: |
@@ -129,7 +125,6 @@ jobs:
           BOT_IMAGE: financetracker-bot:git-${{ github.event.workflow_run.head_sha }}
           TRACKER_IMAGE: financetracker-tracker:git-${{ github.event.workflow_run.head_sha }}
           REPORTER_IMAGE: financetracker-reporter:git-${{ github.event.workflow_run.head_sha }}
-          XRAY_CLIENT_IMAGE: financetracker-xray-client:git-${{ github.event.workflow_run.head_sha }}
         run: |
           {
             printf '## FinanceTracker deploy identity\n\n'
@@ -139,7 +134,6 @@ jobs:
             printf -- '- Image `%s`: `%s`\n' "$BOT_IMAGE" "$ACTUAL_BOT_IMAGE_ID"
             printf -- '- Image `%s`: `%s`\n' "$TRACKER_IMAGE" "$ACTUAL_TRACKER_IMAGE_ID"
             printf -- '- Image `%s`: `%s`\n' "$REPORTER_IMAGE" "$ACTUAL_REPORTER_IMAGE_ID"
-            printf -- '- Image `%s`: `%s`\n' "$XRAY_CLIENT_IMAGE" "$ACTUAL_XRAY_CLIENT_IMAGE_ID"
             printf -- '- financetracker-provider: `%s`\n' "$ACTUAL_PROVIDER_IMAGE_ID"
             printf -- '- Migrate image: `%s`\n' "$ACTUAL_MIGRATE_IMAGE_ID"
           } >> "$GITHUB_STEP_SUMMARY"

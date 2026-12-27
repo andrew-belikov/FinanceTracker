@@ -14,13 +14,14 @@ from financetracker.common.readiness_state import clear_ready_state, write_ready
 from financetracker.common.runtime_paths import configured_runtime_file
 from financetracker.bot.proxy_smoke import (
     RuntimeConfigurationError,
+    resolve_proxy_target,
     run_startup_smoke,
     validate_database_credentials,
 )
 
 
 PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
-REQUIRED_NO_PROXY = ("localhost", "127.0.0.1", "db", "tracker", "reporter", "xray-client")
+REQUIRED_NO_PROXY = ("localhost", "127.0.0.1", "db", "tracker", "reporter", "vpn-financetracker")
 BOT_STARTUP_RETRY_EXIT_CODE = 76
 BOT_READY_FILE = configured_runtime_file("BOT_READY_FILE", "financetracker-bot.ready")
 
@@ -51,7 +52,9 @@ def merge_csv_values(values: Iterable[str]) -> str:
 
 def configure_proxy_env() -> tuple[bool, str, str]:
     proxy_enabled = is_enabled(os.getenv("BOT_PROXY_ENABLED"))
-    proxy_endpoint = os.getenv("BOT_PROXY_ENDPOINT", "socks5h://xray-client:1080").strip()
+    _, _, proxy_endpoint = resolve_proxy_target()
+    if proxy_enabled and not proxy_endpoint:
+        raise RuntimeConfigurationError("Invalid Telegram SOCKS endpoint")
     no_proxy = merge_csv_values(
         [
             ",".join(REQUIRED_NO_PROXY),
@@ -78,8 +81,10 @@ def configure_proxy_env() -> tuple[bool, str, str]:
 
 def wait_for_proxy_endpoint(proxy_endpoint: str, timeout_seconds: float = 30.0) -> bool:
     parsed = urlparse(proxy_endpoint)
-    host = parsed.hostname or "xray-client"
-    port = parsed.port or 1080
+    if not parsed.hostname or not parsed.port:
+        return False
+    host = parsed.hostname
+    port = parsed.port
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         try:
@@ -187,7 +192,11 @@ def main() -> int:
             return 1
         return 0
 
-    proxy_enabled, proxy_endpoint, no_proxy = configure_proxy_env()
+    try:
+        proxy_enabled, proxy_endpoint, no_proxy = configure_proxy_env()
+    except RuntimeConfigurationError:
+        logger.error("bot_proxy_invalid", "Invalid Telegram SOCKS endpoint.")
+        return 1
     startup_retry_delay_seconds = get_bot_startup_retry_delay_seconds()
     logger.info(
         "bot_proxy_environment_configured",

@@ -72,6 +72,12 @@ workflow берёт из операторской копии только защ
 через `APP_ENV_FILE` и явный `--env-file`. Он исключён из Docker build context
 allowlist-правил `.dockerignore` и не выводится в логи.
 
+Для штатной выкладки нужна внешняя закрытая сеть `vpngateway_financetracker`.
+Compose передаёт переменные по списку для каждой роли. Добавляя параметр,
+обновите `compose.yml` и проверку в `scripts/verify_compose_env.py`.
+В CI используется собственная изолированная сеть. Инструкция по возврату
+бота на предыдущий SOCKS есть в [руководстве](docs/RUNBOOK.md).
+
 Deploy запускает одноразовый сервис `migrate`, ждёт healthcheck сервисов и
 отдельно проверяет, что pending-миграций нет. Если включён `OLLAMA_ENABLED`,
 оператор передаёт также `-f compose.ollama.yml`; базовый stack не требует
@@ -128,7 +134,7 @@ uv pip compile requirements/tracker.in --generate-hashes --python-version 3.12 -
 
 ```bash
 export APP_ENV_FILE=.env
-docker compose --env-file "$APP_ENV_FILE" up -d --build --force-recreate --remove-orphans --wait
+docker compose --env-file "$APP_ENV_FILE" up -d --build --force-recreate --wait
 docker compose --env-file "$APP_ENV_FILE" run --rm migrate --check
 docker compose --env-file "$APP_ENV_FILE" ps
 docker compose --env-file "$APP_ENV_FILE" logs --tail=200 bot

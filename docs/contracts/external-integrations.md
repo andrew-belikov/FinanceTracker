@@ -118,27 +118,14 @@ retry-контракт к нему неприменим.
 Внешний AI-текст не меняет канонический
 [monthly report payload](monthly-report-payload.md).
 
-## VLESS/Xray transport
+## VPNGateway
 
-| Поле | Контракт |
-|---|---|
-| Producer | primary/fallback VLESS endpoints |
-| Consumer | `xray-client`, затем только `bot` через SOCKS |
-| Внутренняя граница | Docker-only SOCKS listener, без host port publishing |
-| Конфигурация | `BOT_VLESS_URL`, optional `BOT_VLESS_FALLBACK_URL`, `XRAY_*` |
-
-Локальные гарантии:
-
-- proxy включается только явно; без URL при включённом режиме startup завершается
-  ошибкой;
-- VLESS URL валидируется до запуска Xray; поддерживаемые security — `none` и
-  `reality`, network — `tcp`, `raw`, `kcp`;
-- секретная часть URL и user id не попадают в status/log summary;
-- readiness требует поднятого локального SOCKS listener и успешного smoke через
-  proxy;
-- runtime smoke после заданного числа ошибок переключает primary/fallback;
-- proxy network доступна `bot`, но не используется `tracker`, `reporter` и БД;
-- stdout/stderr Xray переизлучаются через общий контракт структурированных логов.
+Бот отправляет Telegram API и долгий опрос через
+`socks5h://vpn-financetracker:1080` в закрытой сети
+`vpngateway_financetracker`. Шлюз разрешает имена и управляет маршрутами.
+При сбое SOCKS бот не повторяет запросы напрямую. Перед началом опроса
+проверяются порт, `getMe` и прямое соединение с БД. Ключи VPN не нужны
+ни одному приложению FinanceTracker. Шлюз не получает токен Telegram.
 
 ## Источники истины и проверка
 
@@ -147,7 +134,7 @@ retry-контракт к нему неприменим.
 | T-Invest | `tracker/tinvest_client.py`, `tracker/operations_sync.py` | `test_tracker_api_resilience.py`, `test_payout_calendar.py` |
 | Telegram | `bot/bot.py`, `bot/runtime.py`, `bot/jobs.py` | `test_bot_commands.py`, `test_bot_startup_resilience.py`, `test_notification_delivery_contracts.py` |
 | Ollama | `reporting/report_ai.py` | `test_report_ai.py`, `test_report_pipeline.py` |
-| VLESS/Xray | `xray/entrypoint.py`, `xray/render_config.py`, Compose topology | `test_xray_proxy_config.py`, `test_compose_healthchecks.py`, Compose config check |
+| VPNGateway | `bot/entrypoint.py`, `bot/proxy_smoke.py`, `compose.yml` | `test_proxy_smoke_contract.py`, `scripts/verify_compose_env.py` |
 
 Имена переменных, defaults и fail-fast правила находятся в
 [контракте конфигурации](configuration.md). Формат operational events — в

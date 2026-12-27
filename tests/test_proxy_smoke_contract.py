@@ -65,6 +65,54 @@ class ProxySmokeContractTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIn("private payload", details)
 
+    def test_invalid_proxy_does_not_attempt_direct_telegram(self):
+        from financetracker.bot import proxy_smoke
+        for endpoint in ("", "http://example.invalid", "socks5h://localhost:bad"):
+            with (
+                self.subTest(endpoint=endpoint),
+                mock.patch.dict(os.environ, {"BOT_PROXY_ENABLED": "true", "BOT_PROXY_ENDPOINT": endpoint}),
+                mock.patch.object(proxy_smoke, "validate_database_credentials"),
+                mock.patch.object(proxy_smoke, "probe_telegram") as probe,
+            ):
+                self.assertEqual(proxy_smoke.collect_results()[0], 1)
+                probe.assert_not_called()
+
+    def test_entrypoint_blocks_malformed_proxy_before_logging_or_network(self):
+        from financetracker.bot import entrypoint
+        invalid = "socks5h://example.invalid:1080?private"
+        with (
+            mock.patch.dict(os.environ, {"BOT_PROXY_ENABLED": "true", "BOT_PROXY_ENDPOINT": invalid}),
+            mock.patch.object(entrypoint, "clear_bot_ready_state"),
+            mock.patch.object(entrypoint, "validate_database_credentials"),
+            mock.patch.object(entrypoint, "logger") as logger,
+            mock.patch.object(entrypoint, "wait_for_proxy_endpoint") as wait,
+            mock.patch.object(entrypoint, "run_startup_smoke") as smoke,
+        ):
+            self.assertEqual(entrypoint.main(), 1)
+            wait.assert_not_called()
+            smoke.assert_not_called()
+            self.assertNotIn(invalid, repr(logger.mock_calls))
+
+    def test_probe_does_not_log_request_urls_on_failure(self):
+        client = mock.MagicMock()
+        client.__enter__.return_value.get.side_effect = OSError("private request URL")
+        self.symbols["httpx"].Client.return_value = client
+        result = self.symbols["probe_telegram"](timeout=1, proxy_url="socks5h://example.invalid:1080")
+        self.assertEqual(result, (False, "OSError"))
+
+    def test_shared_proxy_failure_never_retries_direct(self):
+        from financetracker.bot import proxy_smoke
+        endpoint = "socks5h://vpn-financetracker:1080"
+        with (
+            mock.patch.dict(os.environ, {"BOT_PROXY_ENABLED": "true", "BOT_PROXY_ENDPOINT": endpoint,
+                                         "HTTPS_PROXY": "http://example.invalid"}),
+            mock.patch.object(proxy_smoke, "validate_database_credentials"),
+            mock.patch.object(proxy_smoke, "probe_tcp", return_value=(True, "ok")),
+            mock.patch.object(proxy_smoke, "probe_telegram", return_value=(False, "failed")) as probe,
+        ):
+            self.assertEqual(proxy_smoke.collect_results()[0], 1)
+            probe.assert_called_once_with(timeout=15.0, proxy_url=endpoint)
+
     def test_entrypoint_stops_before_polling_when_smoke_fails(self):
         entrypoint_file = PROJECT_ROOT / "src" / "financetracker" / "bot" / "entrypoint.py"
         entrypoint_ast = ast.parse(entrypoint_file.read_text(encoding="utf-8"))

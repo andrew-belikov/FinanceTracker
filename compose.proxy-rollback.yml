@@ -1,0 +1,10 @@
+# Temporary return to the existing isolated SOCKS service. Never starts or builds it.
+services:
+  bot:
+    environment:
+      BOT_PROXY_ENDPOINT: socks5h://xray-client:1080
+      BOT_PROXY_NO_PROXY: localhost,127.0.0.1,db,tracker,reporter,xray-client
+
+networks:
+  bot_proxy_internal:
+    name: financetracker_bot_proxy_internal

@@ -29,12 +29,6 @@ services:
       REPORTER_SERVICE_KEY: ci_reporter_service_key
       OLLAMA_ENABLED: "false"
 
-  xray-client:
-    container_name: financetracker-ci-xray-client-1
-    environment:
-      APP_ENV: ci
-      BOT_PROXY_ENABLED: "false"
-
   migrate:
     container_name: financetracker-ci-migrate-1
     environment:
@@ -66,5 +60,7 @@ volumes:
 networks:
   default:
     internal: true
-  xray_egress:
+  bot_proxy_internal:
+    external: false
+    name: financetracker-ci-proxy
     internal: true

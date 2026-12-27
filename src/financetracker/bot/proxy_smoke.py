@@ -58,7 +58,7 @@ def probe_tcp(host: str, port: int, timeout: float) -> tuple[bool, str]:
         with socket.create_connection((host, port), timeout=timeout):
             return True, "connected"
     except OSError as exc:
-        return False, str(exc)
+        return False, type(exc).__name__
 
 
 def probe_telegram(timeout: float, proxy_url: str | None) -> tuple[bool, str]:
@@ -85,21 +85,25 @@ def probe_telegram(timeout: float, proxy_url: str | None) -> tuple[bool, str]:
                 return False, "http_status=200 telegram_ok=false"
             return True, "http_status=200 telegram_ok=true"
     except Exception as exc:  # pragma: no cover - network-dependent
-        return False, str(exc)
+        return False, type(exc).__name__
 
 
 def resolve_proxy_target() -> tuple[str | None, int | None, str]:
-    proxy_url = (
-        os.getenv("HTTPS_PROXY")
-        or os.getenv("https_proxy")
-        or os.getenv("ALL_PROXY")
-        or os.getenv("all_proxy")
-        or os.getenv("BOT_PROXY_ENDPOINT", "")
-    ).strip()
-    if not proxy_url:
-        return None, None, ""
-    parsed = urlparse(proxy_url)
-    return parsed.hostname, parsed.port, proxy_url
+    proxy_url = os.getenv("BOT_PROXY_ENDPOINT", "socks5h://vpn-financetracker:1080").strip()
+    try:
+        parsed = urlparse(proxy_url)
+        if (
+            parsed.scheme == "socks5h"
+            and parsed.hostname
+            and parsed.port
+            and parsed.username is None
+            and parsed.password is None
+            and not (parsed.path or parsed.params or parsed.query or parsed.fragment)
+        ):
+            return parsed.hostname, parsed.port, proxy_url
+    except ValueError:
+        pass
+    return None, None, ""
 
 
 def collect_results() -> tuple[int, list[dict[str, str]]]:
@@ -133,10 +137,10 @@ def collect_results() -> tuple[int, list[dict[str, str]]]:
             {
                 "check": "proxy_endpoint",
                 "ok": "false",
-                "details": f"invalid proxy url: {proxy_url or '<empty>'}",
+                "details": "invalid SOCKS endpoint",
             }
         )
-        exit_code = 1
+        return 1, results
 
     db_host = os.getenv("DB_HOST", "db").strip()
     db_port = int(os.getenv("DB_PORT", "5432"))

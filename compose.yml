@@ -2,6 +2,13 @@
 # Запуск из корня проекта:
 #   docker compose up -d --build
 
+# Pass only declared settings. The deployment env file can also contain legacy proxy credentials.
+x-common-environment: &common-environment
+  TIMEZONE:
+  SCHED_TZ:
+  LOG_LEVEL:
+  DB_DSN:
+
 services:
   db:
     # Digest bumps are separate reviewed changes; keep CI and deployment receipt in sync.
@@ -20,48 +27,14 @@ services:
       retries: 20
     restart: unless-stopped
 
-  xray-client:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.xray-client
-    image: ${XRAY_CLIENT_IMAGE:-financetracker-xray-client}
-    container_name: financetracker-xray-client-1
-    environment:
-      APP_ENV: ${APP_ENV:-dev}
-      APP_SERVICE: xray_client
-      BOT_PROXY_ENABLED: ${BOT_PROXY_ENABLED:-false}
-      BOT_VLESS_URL: ${BOT_VLESS_URL:-}
-      BOT_VLESS_FALLBACK_URL: ${BOT_VLESS_FALLBACK_URL:-}
-      XRAY_HEALTHCHECK_URL: https://api.ipify.org
-      XRAY_LOCAL_PROXY_PORT: "1080"
-    expose:
-      - "1080"
-    healthcheck:
-      test: ["CMD", "financetracker-xray-healthcheck"]
-      interval: 10s
-      timeout: 15s
-      retries: 6
-      start_period: 10s
-    networks:
-      - bot_proxy_internal
-      - xray_egress
-    read_only: true
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-    restart: unless-stopped
-
   migrate:
     image: ${TRACKER_IMAGE:-financetracker-tracker}
     entrypoint: ["financetracker-migrate"]
     depends_on:
       db:
         condition: service_healthy
-    env_file:
-      - ${APP_ENV_FILE:-.env}
     environment:
+      <<: *common-environment
       APP_ENV: ${APP_ENV:-dev}
       APP_SERVICE: iis_tracker_migrate
       DB_HOST: db
@@ -89,9 +62,36 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    env_file:
-      - ${APP_ENV_FILE:-.env}
     environment:
+      <<: *common-environment
+      TINKOFF_ACCOUNT_ID:
+      PAYOUT_CALENDAR_HORIZON_DAYS:
+      PAYOUT_CALENDAR_TAX_RATE_PCT:
+      TZ:
+      INTRADAY_DAILY_PUSH_HOUR:
+      INTRADAY_DAILY_PUSH_MINUTE:
+      TINVEST_API_TOKEN:
+      TINVEST_BASE_URL:
+      TINVEST_PORTFOLIO_CURRENCY:
+      TINVEST_ACCOUNT_STATUS:
+      OPERATIONS_MAX_PAGES:
+      PAYOUT_DIVIDEND_RECORD_LOOKBACK_DAYS:
+      PAYOUT_CALENDAR_SYNC_HOUR:
+      PAYOUT_CALENDAR_SYNC_MINUTE:
+      VERIFY_SSL:
+      ALLOW_INSECURE_TLS_FOR_TESTS:
+      TINVEST_HTTP_TIMEOUT_SECONDS:
+      TINVEST_HTTP_RETRY_TOTAL:
+      TINVEST_HTTP_BACKOFF_SECONDS:
+      TINVEST_HTTP_MAX_BACKOFF_SECONDS:
+      TINVEST_HTTP_POOL_CONNECTIONS:
+      TINVEST_HTTP_POOL_MAXSIZE:
+      TINVEST_INSTRUMENT_CACHE_TTL_SECONDS:
+      TINVEST_INSTRUMENT_CACHE_MAX_ENTRIES:
+      SNAPSHOT_MODE:
+      SNAPSHOT_INTERVAL_MINUTES:
+      SNAPSHOT_HOUR:
+      SNAPSHOT_MINUTE:
       APP_ENV: ${APP_ENV:-dev}
       APP_SERVICE: ${APP_SERVICE_TRACKER:-iis_tracker}
       DB_HOST: db
@@ -126,11 +126,29 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-      xray-client:
-        condition: service_healthy
-    env_file:
-      - ${APP_ENV_FILE:-.env}
     environment:
+      <<: *common-environment
+      TINKOFF_ACCOUNT_ID:
+      PAYOUT_CALENDAR_HORIZON_DAYS:
+      PAYOUT_CALENDAR_TAX_RATE_PCT:
+      JOBQUEUE_SMOKE_TEST_DELAY_SECONDS:
+      TELEGRAM_BOT_TOKEN:
+      ALLOWED_USER_IDS:
+      ACCOUNT_FRIENDLY_NAME:
+      PLAN_ANNUAL_CONTRIB_RUB:
+      DAILY_SUMMARY_HOUR:
+      DAILY_SUMMARY_MINUTE:
+      INTRADAY_DAILY_PUSH_HOUR:
+      INTRADAY_DAILY_PUSH_MINUTE:
+      YESTERDAY_PEAK_ALERT_HOUR:
+      YESTERDAY_PEAK_ALERT_MINUTE:
+      PAYOUT_WEEKLY_TIMEZONE:
+      PAYOUT_WEEKLY_HOUR:
+      PAYOUT_WEEKLY_MINUTE:
+      BOT_COMMAND_MAX_CONCURRENCY:
+      BOT_COMMAND_TIMEOUT_SECONDS:
+      BOT_STARTUP_RETRY_DELAY_SECONDS:
+      TODAY_WIDGET_STATE_FILE:
       APP_ENV: ${APP_ENV:-dev}
       APP_SERVICE: ${APP_SERVICE_BOT:-iis_tracker_bot}
       TZ: ${TIMEZONE:-Europe/Moscow}
@@ -142,9 +160,10 @@ services:
       REPORTER_INTERNAL_URL: ${REPORTER_INTERNAL_URL:-http://reporter:8088}
       REPORTER_REQUEST_TIMEOUT_SECONDS: ${REPORTER_REQUEST_TIMEOUT_SECONDS:-180}
       REPORTER_SERVICE_KEY: ${REPORTER_SERVICE_KEY:?REPORTER_SERVICE_KEY must be set}
-      BOT_PROXY_ENABLED: ${BOT_PROXY_ENABLED:-false}
-      BOT_PROXY_ENDPOINT: socks5h://xray-client:1080
-      BOT_PROXY_NO_PROXY: localhost,127.0.0.1,db,tracker,reporter,xray-client
+      BOT_PROXY_ENABLED: "true"
+      JOBQUEUE_SMOKE_TEST_ON_START: "false"
+      BOT_PROXY_ENDPOINT: socks5h://vpn-financetracker:1080
+      BOT_PROXY_NO_PROXY: localhost,127.0.0.1,db,tracker,reporter,vpn-financetracker
       BOT_READY_FILE: /tmp/financetracker-bot.ready
       BOT_READY_MAX_AGE_SECONDS: ${BOT_READY_MAX_AGE_SECONDS:-120}
       BOT_READY_HEARTBEAT_SECONDS: ${BOT_READY_HEARTBEAT_SECONDS:-30}
@@ -179,9 +198,13 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    env_file:
-      - ${APP_ENV_FILE:-.env}
     environment:
+      <<: *common-environment
+      TINKOFF_ACCOUNT_ID:
+      PAYOUT_CALENDAR_HORIZON_DAYS:
+      PAYOUT_CALENDAR_TAX_RATE_PCT:
+      ACCOUNT_FRIENDLY_NAME:
+      PLAN_ANNUAL_CONTRIB_RUB:
       APP_ENV: ${APP_ENV:-dev}
       APP_SERVICE: ${APP_SERVICE_REPORTER:-iis_tracker_reporter}
       TZ: ${TIMEZONE:-Europe/Moscow}
@@ -238,7 +261,7 @@ volumes:
 
 networks:
   bot_proxy_internal:
-    internal: true
+    external: true
+    name: vpngateway_financetracker
   bot_reporter_internal:
     internal: true
-  xray_egress: {}

@@ -35,7 +35,7 @@
 | `bot` | Telegram UI, scheduling/delivery, bot-owned writes, charts и dataset export | Broker ingestion и PDF rendering implementation |
 | `reporting` | Monthly report read model, payload, narrative, charts, HTML/PDF и internal HTTP server | Telegram SDK и product writes |
 | `provider` | [Каталог, схемы и чтение](contracts/provider.md) для PersonalGateway | Запись, Telegram, сбор у брокера |
-| `xray` | VLESS parsing, Xray process lifecycle, SOCKS health/failover | Database и product data |
+| `xray` | Прежний код прокси, не участвует в выкладке | Database и product data |
 
 `common` и `domain` — нижние независимые слои. Product packages могут
 использовать их, `config` и `database`, но не другие product packages. Точный
@@ -149,7 +149,7 @@
 | `financetracker-tracker` | `tracker.cli:main` | Долгоживущий scheduler process |
 | `financetracker-bot` | `bot.cli:main` | Supervisor + Telegram child process |
 | `financetracker-reporter` | `reporting.cli:main` | Долгоживущий bounded HTTP server |
-| `financetracker-xray` | `xray.cli:main` | Долгоживущий proxy supervisor или disabled-mode process |
+| `financetracker-xray` | `xray.cli:main` | Прежний клиент, в текущем Compose не запускается |
 | `*-healthcheck` | Package-specific healthcheck | Короткий probe, запускаемый Compose |
 
 Startup dependency chain:
@@ -158,7 +158,7 @@ Startup dependency chain:
 db healthy ─► migrate success ─┬─► tracker
                                ├─► reporter
                                └─► bot
-xray-client healthy ──────────────► bot
+VPNGateway SOCKS + getMe ─────────► опрос Telegram
 ```
 
 В base Compose bot не ждёт health reporter на уровне `depends_on`; рабочий

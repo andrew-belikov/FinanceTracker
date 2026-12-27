@@ -6,7 +6,7 @@
 ## Базовые Принципы
 
 - Основной Docker entrypoint это корневой `compose.yml`.
-- По умолчанию сервисы читают `${APP_ENV_FILE:-.env}`. Для другого файла экспортируйте `APP_ENV_FILE` и передавайте `--env-file "$APP_ENV_FILE"` каждой Compose-команде.
+- Для подстановки переменных Compose использует `${APP_ENV_FILE:-.env}`. Для другого файла экспортируйте `APP_ENV_FILE` и передавайте `--env-file "$APP_ENV_FILE"` каждой Compose-команде.
 - Не используйте `docker compose down -v`, если хотите сохранить данные Postgres.
 
 ## Первый Запуск
@@ -23,7 +23,7 @@ cp .env.example .env
 docker volume create financetracker_fintracker-db
 ```
 
-3. Поднимите стек:
+3. Убедитесь, что VPNGateway создал внутреннюю сеть `vpngateway_financetracker` и доступен по адресу `vpn-financetracker:1080`. Поднимите стек.
 
 ```bash
 docker compose up -d --build
@@ -76,16 +76,39 @@ docker logs --tail=200 financetracker-bot-1
 Изменение `docker/certs/` также доставляется обычным exact-SHA deploy: сертификаты
 встраиваются в образ `tracker` при сборке.
 
-## Проверка логирования после deploy
+## Перенос бота и возврат SOCKS
 
-После обновления проверьте JSON records за период обычной нагрузки. Штатные
-Xray connection records должны иметь уровень `DEBUG`, а APScheduler не должен
-выдавать минутные `auto_log` ниже `WARNING`:
+Рабочий Compose подключает только `bot` к сети `vpngateway_financetracker`.
+Проверьте `Internal=true`, доступность входа и шлюза. Бот ждёт SOCKS на старте,
+проверяет `getMe` и связь с БД до опроса Telegram. Выпуск не управляет шлюзом.
+
+До окончания наблюдения сохраните работающий прежний SOCKS на закрытой сети
+`financetracker_bot_proxy_internal`. Не используйте `--remove-orphans`.
+Зафиксируйте прежние ID образов и версию Compose. При ошибке возврата образов
+проверьте также маршрут бота. Если он начинал с прежней сети, сценарий
+`scripts/deploy_services.sh` сам подключит дополнение для возврата.
+При последующих откатах образов сохраняется общий шлюз.
+
+Для возврата только маршрута во время перехода экспортируйте сохранённый
+`BOT_IMAGE` (неизменяемый ID), `APP_ENV_FILE` и `COMPOSE_PROJECT_NAME=financetracker`.
+Убедитесь, что прежний SOCKS доступен. Используйте тот же выпуск Compose,
+сохраняя применимые дополнения поставщика и Ollama в `COMPOSE_FILE`.
 
 ```bash
-docker compose logs --since=1h --no-log-prefix xray-client \
-  | grep '"event": "xray_process_output"' \
-  | grep -Ev '"level": "(DEBUG|WARNING|ERROR|CRITICAL)"' || true
+export COMPOSE_FILE="${COMPOSE_FILE:-compose.yml}:compose.proxy-rollback.yml"
+docker compose --env-file "$APP_ENV_FILE" up -d --no-deps --no-build --pull never --wait bot
+docker compose --env-file "$APP_ENV_FILE" exec -T bot python -m financetracker.bot.proxy_smoke
+```
+
+Для возврата к VPNGateway повторите команды с исходным `COMPOSE_FILE`.
+Проверьте отсутствие VLESS в окружении и подключённых файлах, опрос Telegram,
+связь с reporter, готовность tracker и сохранность ID у БД, поставщика и шлюза.
+
+## Проверка логирования после deploy
+
+Проверяйте уровень журналов APScheduler за период обычной нагрузки.
+
+```bash
 docker compose logs --since=1h --no-log-prefix bot tracker \
   | grep '"logger": "apscheduler' \
   | grep -Ev '"level": "(WARNING|ERROR|CRITICAL)"' || true
@@ -251,14 +274,9 @@ docker compose exec -T db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT 
 - `/structure`
 - `/twr`
 
-Если нужна принудительная проверка JobQueue, временно включите:
-
-```env
-JOBQUEUE_SMOKE_TEST_ON_START=true
-JOBQUEUE_SMOKE_TEST_DELAY_SECONDS=20
-```
-
-После рестарта `bot` он отправит тестовое сообщение в каждый `TARGET_CHAT_IDS`.
+Штатная выкладка и возврат фиксируют `JOBQUEUE_SMOKE_TEST_ON_START=false`
+даже при прежнем значении в `.env`. Для проверки маршрута достаточно
+`getMe`. Плановые уведомления и восстановление пропущенных заданий сохранены.
 
 ## Типовые Диагностические Сценарии
 

@@ -3,7 +3,7 @@
 - **Contract ID / версия:** `runtime_configuration.v1`
 - **Статус:** active
 - **Владельцы:** `config` (DB/T-Invest), service runtime (`tracker`, `bot`,
-  `reporter`, `xray-client`), Compose (wiring)
+  `reporter`), Compose (wiring)
 - **Producer:** deployment environment / `.env`
 - **Consumers:** Compose и процессы FinanceTracker
 - **Проверка:** `.env.example`, `compose*.yml`, runtime parsers и config tests
@@ -11,7 +11,7 @@
 ## Источники и precedence
 
 Production-конфигурация поступает из `${APP_ENV_FILE:-.env}`. Compose
-`environment` поверх `env_file` задаёт внутренние service endpoints и mapping
+передаёт каждой роли только объявленные в `environment` переменные, задаёт внутренние адреса и соответствие
 `POSTGRES_* → DB_*`. Для БД непустой `DB_DSN` имеет приоритет над
 `DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD`; DSN собирается через
 `sqlalchemy.URL.create`, поэтому reserved characters credentials экранируются.
@@ -28,7 +28,6 @@ Production-конфигурация поступает из `${APP_ENV_FILE:-.en
 | `TELEGRAM_BOT_TOKEN` | обязательный вне CI smoke | bot |
 | `TINVEST_API_TOKEN` | обязательный вне container smoke | tracker |
 | `REPORTER_SERVICE_KEY` | обязательный, минимум 16 символов; рекомендуются 32 random bytes | bot, reporter |
-| `BOT_VLESS_URL`, `BOT_VLESS_FALLBACK_URL` | sensitive share links; обязательны только для включённых маршрутов | xray-client |
 
 Secrets MUST NOT попадать в Git, логи, health payload, debug artifacts или
 документацию. `.env.example` хранит только placeholders. Ротация reporter key
@@ -104,7 +103,7 @@ fail-fast; тихий UTC fallback tracker не является production guar
 | `PAYOUT_WEEKLY_TIMEZONE` | `Europe/Moscow` | IANA zone |
 | `PAYOUT_WEEKLY_HOUR` / `_MINUTE` | `10` / `0` | Monday digest |
 | `PAYOUT_CALENDAR_TAX_RATE_PCT` | `13` | Decimal in `0..100` |
-| `JOBQUEUE_SMOKE_TEST_ON_START` | `false` | truthy: `1,true,yes,on` |
+| `JOBQUEUE_SMOKE_TEST_ON_START` | `false` | зафиксировано в Compose, тестовые сообщения при запуске отключены |
 | `JOBQUEUE_SMOKE_TEST_DELAY_SECONDS` | `20` | integer seconds |
 | `TODAY_WIDGET_STATE_FILE` | `/var/lib/financetracker-bot/today-widgets.json` | файл ID и хешей последних виджетов; родительский каталог доступен боту на запись, в Compose используется том `bot-state` |
 | `BOT_COMMAND_MAX_CONCURRENCY` | `2` | clamped to `1..8` |
@@ -144,10 +143,10 @@ Artifacts содержат чувствительные финансовые д�
 
 ## Proxy
 
-`BOT_PROXY_ENABLED=false` оставляет bot без VLESS route. При включении
-`xray-client` получает primary/fallback share links, слушает внутренний
-`XRAY_LOCAL_PROXY_PORT=1080`; bot получает `BOT_PROXY_ENDPOINT` и no-proxy для
-`db`, `tracker`, `reporter`, `xray-client`, localhost. Reporter client
+В рабочем Compose `BOT_PROXY_ENABLED=true`. Через вход
+`socks5h://vpn-financetracker:1080` бот обращается к Telegram.
+`BOT_PROXY_ENDPOINT` задаёт адрес, внутренние службы, localhost и имя
+прокси входят в `BOT_PROXY_NO_PROXY`. Клиент reporter
 дополнительно создаёт explicit empty `ProxyHandler`, поэтому internal PDF call
 не должен уйти через Telegram proxy.
 

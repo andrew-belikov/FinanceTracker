@@ -77,9 +77,9 @@ ruleset для `main`: запрет force-push/delete и обязательны�
 `19:10` с понедельника по пятницу. Она не меняет время или семантику основной
 ежедневной рассылки.
 Утренний trigger нового максимума запускается отдельно; по умолчанию это `08:00`.
-- `JOBQUEUE_SMOKE_TEST_ON_START` — одноразовый тест отправки через JobQueue при старте бота (`true/false`).
+- Compose фиксирует `JOBQUEUE_SMOKE_TEST_ON_START=false` при запуске и откате. Плановые рассылки продолжают работать.
 - `TODAY_WIDGET_STATE_FILE` — файл состояния последнего виджета в каждом личном чате. В Compose хранится в томе `bot-state` по пути `/var/lib/financetracker-bot/today-widgets.json`. При запуске вне Compose укажите путь с существующим доступным для записи родительским каталогом.
-- `JOBQUEUE_SMOKE_TEST_DELAY_SECONDS` — задержка перед smoke-test после старта (секунды).
+- `JOBQUEUE_SMOKE_TEST_DELAY_SECONDS` задаёт задержку в секундах только для отдельного теста вне штатного Compose.
 
 Недельные отчёты отправляются по пятницам, месячные — в последний день месяца. Время отправки задаётся через `DAILY_SUMMARY_HOUR` / `DAILY_SUMMARY_MINUTE` в таймзоне `TIMEZONE`.
 Сводка ожидаемых купонов и дивидендов запускается отдельным JobQueue каждый понедельник. В `python-telegram-bot 21.x` понедельник задаётся как `days=(1,)`, потому что `0` соответствует воскресенью.
@@ -140,9 +140,6 @@ ruleset для `main`: запрет force-push/delete и обязательны�
 - `REPORT_PDF_ENGINE` — backend генерации PDF. Для текущего monthly PDF используется `weasyprint`.
 - `REPORT_DEBUG_SAVE_HTML` и `REPORT_DEBUG_SAVE_PAYLOAD` — сохранять чувствительные промежуточные artifacts (`true/false`). По умолчанию persistent debug-файлы не создаются.
 - При включении debug обязателен отдельный `REPORT_DEBUG_DIR`: каталог приводится к `0700`, файлы — к `0600`; `REPORT_DEBUG_MAX_FILES` и `REPORT_DEBUG_MAX_AGE_SECONDS` задают bounded retention. Эти файлы содержат финансовые данные и не должны попадать в backup, shared volume или логи.
-- `BOT_PROXY_ENABLED` — включает outbound proxy только для контейнера `bot` (`true/false`).
-- `BOT_VLESS_URL` — основной VLESS share link для `xray-client`. Рекомендуется хранить значение в кавычках, чтобы `#label` в конце ссылки не отрезался парсером `.env`.
-- `BOT_VLESS_FALLBACK_URL` — дополнительный VLESS share link. Если основной `BOT_VLESS_URL` не проходит render/startup smoke или активный маршрут позже деградирует, `xray-client` автоматически пробует следующий кандидат.
 - `BOT_STARTUP_RETRY_DELAY_SECONDS` — пауза между supervised-перезапусками процесса `bot.py`, если Telegram API временно недоступен через proxy или прямой транспорт (по умолчанию `15` секунд).
 
 Доверенные сертификаты из `docker/certs/` встраиваются в образ `tracker` на
@@ -152,19 +149,17 @@ store при старте.
 
 ### Proxy только для `bot`
 
-- При `BOT_PROXY_ENABLED=false` контейнер `bot` запускается без
-  `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` и обращается к Telegram напрямую.
-- Сервис `xray-client` поднимается вместе со стеком. При `BOT_PROXY_ENABLED=false` он остаётся в idle-режиме с `healthy` status, пишет `xray_proxy_disabled`, но не запускает процесс `xray` и не открывает proxy route.
-- При `BOT_PROXY_ENABLED=true` `bot` направляет Telegram-трафик через локальный SOCKS endpoint `socks5h://xray-client:1080`.
-- `xray-client` принимает до двух кандидатных ссылок: основную `BOT_VLESS_URL` и fallback `BOT_VLESS_FALLBACK_URL`. Кандидаты проверяются по очереди, активной остаётся первая ссылка, которая успешно прошла startup smoke; дальше сервис продолжает runtime-проверки и при повторяющихся сбоях переключается на следующий кандидат.
-- Основной и fallback URL могут использовать разные transport/security-настройки. Текущий парсер поддерживает Reality/TCP и VLESS с `security=none`, включая `type=kcp`.
-- Внутренние адреса (`localhost`, `127.0.0.1`, `db`, `tracker`, `reporter`, `xray-client`) добавляются в `NO_PROXY`, поэтому внутренние обращения не уходят в proxy.
+- В штатном Compose доступ к Telegram обязателен через `socks5h://vpn-financetracker:1080`.
+  Шлюз и закрытая сеть `vpngateway_financetracker` принадлежат VPNGateway.
+  При недоступности SOCKS запуск опроса блокируется до успешной проверки.
+- Из FinanceTracker к этой сети подключён только бот. Для БД, tracker и reporter
+  сохраняются прямые обращения. Адрес Telegram разрешает шлюз.
+- Каждая роль получает только перечисленные в Compose настройки.
+  Ссылки VLESS и ключи VPN в окружении приложений не нужны.
 - Long polling (`getUpdates`) и обычные Bot API запросы используют один и тот же явный proxy endpoint из `BOT_PROXY_ENDPOINT`; это снижает риск зависшего polling при переезде между хостами.
 - Если `bot.py` не может инициализироваться из-за транспортного `TimedOut` / `NetworkError`, `entrypoint.py` не завершает весь контейнер сразу, а перезапускает сам процесс бота с паузой `BOT_STARTUP_RETRY_DELAY_SECONDS`.
 - Если watchdog два раза подряд видит backlog Telegram updates при превышении порога стагнации, `bot` завершает процесс и рассчитывает на автоматический рестарт контейнера через `restart: unless-stopped`.
-- `xray-client` тоже использует `restart: unless-stopped`, поэтому после ребута хоста или Docker daemon он поднимается снова; idle-режим при `BOT_PROXY_ENABLED=false` предотвращает restart-loop.
-- `xray-client` проверяет не только локальный порт, но и outbound-маршрут через `XRAY_HEALTHCHECK_URL`; в compose по умолчанию используется `https://api.ipify.org`.
-- Readiness/status-файлы по умолчанию создаются в platform temporary directory контейнера. Для нестандартного writable mount доступны `TRACKER_READY_FILE`, `BOT_READY_FILE`, `XRAY_STATUS_FILE` и `XRAY_CONFIG_FILE`; значения должны быть доступны процессу и healthcheck соответствующего сервиса.
+- Файлы готовности бота и tracker в tmpfs должны быть доступны процессу и проверке состояния.
 - `tracker` и `db` не получают proxy env и продолжают работать напрямую.
 
 ## Reporter runtime
@@ -197,7 +192,6 @@ docker compose --env-file "$APP_ENV_FILE" -f compose.yml -f compose.ollama.yml u
 
 - `reporter` подключается к внешней Docker-сети `localllm_localllm` только при
   явном `compose.ollama.yml`;
-- `bot` и `xray-client` дополнительно соединены выделенной internal-сетью `bot_proxy_internal`; `xray-client` отсутствует в default-сети и не публикует SOCKS port на host;
 - `bot` и `reporter` используют отдельную internal-сеть `bot_reporter_internal`, а служебный ключ остаётся обязательным вторым рубежом;
 - `OLLAMA_BASE_URL=http://ollama:11434`.
 
@@ -209,27 +203,20 @@ docker compose --env-file "$APP_ENV_FILE" -f compose.yml -f compose.ollama.yml u
 
 ```bash
 docker compose ps
-docker compose logs --tail=100 xray-client
-docker compose exec bot python proxy_smoke.py
+docker compose exec -T bot python -m financetracker.bot.proxy_smoke
 ```
 
-Ожидаемо:
-- при `BOT_PROXY_ENABLED=true` `xray-client` в `healthy`;
-- при `BOT_PROXY_ENABLED=false` `xray-client` тоже в `healthy`, но работает в idle-режиме без процесса `xray`;
-- все runtime-процессы проекта пишут JSON Lines в `stdout`, включая `xray-client`, startup smoke, healthcheck и maintenance scripts;
-- в логах `xray-client` есть события `xray_proxy_ready`, `xray_proxy_smoke_completed`, `xray_runtime_smoke_failed`, `xray_runtime_failover_scheduled` и `xray_process_output`;
-- при наличии fallback-ссылки в логах и status file появляется `active_link_role` со значением `primary` или `fallback`;
-- `proxy_smoke.py` подтверждает доступность Telegram API и прямой TCP-доступ к `db` через событие `bot_startup_smoke_completed` или `bot_startup_smoke_failed`.
+Успешная проверка подтверждает TCP-доступ к прокси и БД, а также ответ
+Telegram `getMe`. Она не отправляет сообщений и не запускает второй опрос.
 
 ## Structured logging
 
-- `APP_SERVICE` определяет поле `service` в JSON-логах; для `xray-client` оно фиксируется как `xray_client` в compose-конфиге.
+- `APP_SERVICE` определяет поле `service` в структурированных журналах.
 - `APP_ENV` определяет поле `env`; по умолчанию используется `dev`, если переменная не задана.
 - First-party код должен писать явные события в формате `snake_case` через общий logger из `financetracker.common.logging_setup`.
 - Fallback `event="auto_log"` допустим только для записей без явного события, обычно от сторонних библиотек.
 - В таких fallback-записях formatter добавляет `ctx.event_source`: `library` для сторонних библиотек и `auto` для auto-tagging first-party записи, если код не задал `event` явно.
 - Для дочерних процессов строки stdout/stderr оборачиваются в JSON и получают `ctx.stream`.
-- `financetracker.xray.render_config` остаётся исключением: он печатает конфиг в stdout как полезный data output, а не как лог.
 
 ## Снапшоты
 

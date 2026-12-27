@@ -47,7 +47,7 @@ flowchart LR
     DB --> Reporter[PDF reporter]
     Bot --> Reporter
     Reporter -. опционально .-> Ollama[Ollama]
-    Bot --> Telegram[Telegram]
+    Bot --> VPN[VPNGateway] --> Telegram[Telegram]
 ```
 
 Система запускается одним Docker Compose-стеком:
@@ -58,7 +58,7 @@ flowchart LR
 - `bot` формирует отчёты, отвечает на команды и запускает рассылки;
 - `reporter` собирает PDF, используя детерминированный fallback при недоступности Ollama;
 - `migrate` применяет forward-миграции перед стартом прикладных сервисов;
-- `xray-client` при необходимости предоставляет outbound proxy только для Telegram-бота;
+- `bot` обращается к Telegram через внешний SOCKS5 шлюза VPNGateway.
 - `db` хранит данные в отдельном Docker volume и не публикует порт на host.
 
 Подробнее: [архитектура](docs/ARCHITECTURE.md), [карта проекта](docs/PROJECT_MAP.md)
@@ -69,6 +69,7 @@ flowchart LR
 ### Требования
 
 - Docker Engine или Docker Desktop с Compose v2;
+- VPNGateway с закрытой сетью `vpngateway_financetracker` и входом `vpn-financetracker:1080`;
 - токен Telegram-бота от [@BotFather](https://t.me/BotFather);
 - токен T‑Invest API;
 - Telegram user ID, которому разрешён доступ к боту.
@@ -150,7 +151,7 @@ docker compose logs --tail=100 tracker bot reporter
 - минутные внутридневные наблюдения и будничный итог в `19:10 Europe/Moscow`;
 - правила выбора инвестиционного счёта;
 - PDF reporter и опциональная Ollama;
-- VLESS proxy для Telegram-трафика;
+- выделенный SOCKS5 для Telegram и прямой доступ к внутренним сервисам.
 - тайм-ауты, лимиты и structured logging.
 
 В будничном внутридневном итоге бумаги подписаны как `Название (Тикер)`;
