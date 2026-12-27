@@ -91,7 +91,7 @@ class ComposeContainerSmokeContractTests(unittest.TestCase):
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, compose_ci)
-        self.assertIn("up -d --wait --wait-timeout 120 db migrate tracker reporter xray-client bot", workflow)
+        self.assertIn("up -d --wait --wait-timeout 120 db migrate tracker reporter bot", workflow)
         self.assertIn('"${compose[@]}" run --rm migrate --check', workflow)
 
 

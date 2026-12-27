@@ -5,8 +5,8 @@
 ## Решение
 
 FinanceTracker остаётся одним репозиторием и одним Docker Compose-проектом.
-Runtime-роли `tracker`, `bot`, `reporter`, `migrate` и `xray-client` собираются
-из одного installable package `financetracker`.
+Runtime-роли `tracker`, `bot`, `reporter` и `migrate` собираются
+из одного installable package `financetracker`. Исходящий SOCKS для Telegram предоставляет внешний VPNGateway.
 
 ## Причины
 

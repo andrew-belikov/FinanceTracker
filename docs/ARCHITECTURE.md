@@ -23,8 +23,8 @@ T-Invest API
                            ▲                                  │        ▲
                            │ reads                            │ HTTP   │
                            │                                  ▼        │
-                        reporter ◄────────────────────────────┘   xray-client
-                           │                                      (optional proxy)
+                        reporter ◄────────────────────────────┘   VPNGateway
+                           │                                      (SOCKS5)
                            └──────── optional HTTP ───────► Ollama
 ```
 
@@ -50,7 +50,6 @@ T-Invest API
 | `bot` | `financetracker-bot` | Telegram-команды, плановые отчёты и уведомления, dataset export, управление целями ребалансировки | Telegram long polling; читает product data, пишет bot-owned state; вызывает `reporter` |
 | `reporter` | `financetracker-reporter` | Сбор monthly payload, narrative, графиков, HTML и PDF | Read-only product queries к PostgreSQL; внутренний HTTP; опциональный Ollama |
 | `financetracker-provider` | `financetracker-provider` | [Чтение портфеля](contracts/provider.md) | Отдельная роль PostgreSQL и внутренняя сеть PersonalGateway |
-| `xray-client` | `financetracker-xray` | Локальный SOCKS5 endpoint для Telegram traffic, health probe и failover между VLESS routes | Не обращается к БД; единственный компонент в отдельной egress-сети proxy path |
 
 Канонические console scripts объявлены в
 [`pyproject.toml`](../pyproject.toml). Образы и их системные зависимости заданы
@@ -65,21 +64,19 @@ Dockerfiles (например,
   network для доступа к PostgreSQL. Database port не публикуется на host.
 - `bot` и `reporter` дополнительно подключены к internal network
   `bot_reporter_internal`. Reporter публикует `8088` только внутри Compose.
-- `bot` и `xray-client` подключены к internal network `bot_proxy_internal`.
-  При включённом proxy bot направляет внешний Telegram traffic на
-  `socks5h://xray-client:1080`; адреса внутренних сервисов входят в `NO_PROXY`.
-- `xray-client` подключён к `xray_egress`. При выключенном proxy он сохраняет
-  тот же runtime contract, но не запускает внешний tunnel.
+- Только `bot` подключён к внешней закрытой сети `vpngateway_financetracker`.
+  Через `socks5h://vpn-financetracker:1080` идут запросы Telegram.
+  Для внутренних сервисов используется `NO_PROXY`.
 - Опциональный [`compose.ollama.yml`](../compose.ollama.yml) подключает только
   `reporter` к внешней Ollama network. Базовый deployment от неё не зависит.
 - [`compose.ci.yml`](../compose.ci.yml) заменяет persistent volume на
   ephemeral volume, закрывает egress-сети и включает container-smoke modes;
   production deployment этот override не использует.
 
-Runtime-контейнеры `tracker`, `bot`, `reporter` и `xray-client` работают от
+Runtime-контейнеры `tracker`, `bot` и `reporter` работают от
 непривилегированного UID, с read-only root filesystem, без Linux capabilities,
 с `no-new-privileges` и ограниченным `/tmp` в tmpfs. Readiness `tracker` и `bot`
-передаётся через файлы в этом tmpfs; reporter и xray проверяются активными
+передаётся через файлы в этом tmpfs; reporter проверяется активными
 health probes.
 
 ## Потоки данных
@@ -174,7 +171,7 @@ tracker   bot   reporting   xray
 - `database` владеет SQLAlchemy metadata/models, session factory, canonical
   operations SQL и schema manifest.
 - `config` разбирает конфигурацию без открытия сетевых соединений.
-- `xray` зависит только от общих runtime utilities и не знает о product data.
+- Пакет `xray` сохранён на время перехода. Штатный выпуск его не запускает.
 
 Эти правила закреплены в
 [`tests/test_architecture_boundaries.py`](../tests/test_architecture_boundaries.py).
@@ -195,7 +192,7 @@ tracker   bot   reporting   xray
   limits и не наследует Telegram proxy для internal calls.
 - Bot delivery leases и daily job ledger позволяют восстанавливать зависшие
   попытки без слепой повторной отправки.
-- Xray выполняет startup/runtime probes и переключает primary/fallback route.
+- Проверку выходов и переключение транспорта выполняет внешний VPNGateway.
 
 ## Источники истины
 

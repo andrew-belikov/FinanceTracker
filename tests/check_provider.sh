@@ -139,12 +139,12 @@ for line in sys.stdin:
     assert not any(v in line for v in ("synthetic-other","never-share","Authorization",pathlib.Path(sys.argv[1]).read_text().strip()))
 ' "$PROVIDER_SECRETS/bearer"
 docker kill --signal=KILL "$id" >/dev/null
-for unit in db tracker reporter bot xray-client; do
+for unit in db tracker reporter bot; do
   [[ "$(docker inspect -f '{{.State.Health.Status}}' "$("${compose[@]}" ps -q "$unit")")" == healthy ]]
 done
 "${compose[@]}" up -d --no-deps --no-build --pull never --wait --wait-timeout 60 "$service"
 probe 125.00
 "${compose[@]}" stop "$service"
-for unit in db tracker reporter bot xray-client; do
+for unit in db tracker reporter bot; do
   [[ "$(docker inspect -f '{{.State.Health.Status}}' "$("${compose[@]}" ps -q "$unit")")" == healthy ]]
 done

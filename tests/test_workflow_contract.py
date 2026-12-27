@@ -97,12 +97,18 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('git ls-remote --exit-code origin refs/heads/main', ROLLOUT)
         self.assertIn('verify_image_tag "$db_image_ref" "$db_image_id"', ROLLOUT)
         self.assertIn('test "$(running_container db)" = "$db_container_id"', ROLLOUT)
-        self.assertIn('services=(reporter tracker xray-client bot)', ROLLOUT)
+        self.assertIn('services=(reporter tracker bot)', ROLLOUT)
         self.assertIn('up -d --no-deps --no-build --pull never --wait', ROLLOUT)
         self.assertNotIn('--remove-orphans', ROLLOUT)
 
     def test_deploy_verifies_candidate_ids_and_restores_images_on_failure(self):
-        for service in ("BOT", "TRACKER", "REPORTER", "XRAY_CLIENT"):
+        self.assertNotIn("XRAY_CLIENT_IMAGE", DEPLOY_TEXT + ROLLOUT)
+        self.assertNotIn("xray-client", ROLLOUT + DEPLOY_TEXT + CI_TEXT)
+        self.assertIn("vpngateway_financetracker", ROLLOUT)
+        self.assertIn("compose.proxy-rollback.yml", ROLLOUT)
+        self.assertIn('export COMPOSE_FILE="$rollback_compose_file"', ROLLOUT)
+        self.assertIn('rollback_compose_file+=":$PWD/compose.provider.yml"', ROLLOUT)
+        for service in ("BOT", "TRACKER", "REPORTER"):
             self.assertIn(f"EXPECTED_{service}_IMAGE_ID", ROLLOUT)
             self.assertIn(f"ACTUAL_{service}_IMAGE_ID", ROLLOUT)
         self.assertIn('test "$check_image_id" = "$TRACKER_IMAGE"', ROLLOUT)

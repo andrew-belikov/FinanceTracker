@@ -19,7 +19,7 @@ class ContainerSecurityContractTests(unittest.TestCase):
 
     def test_application_services_use_read_only_root_and_tmpfs(self):
         compose = (ROOT / "compose.yml").read_text(encoding="utf-8")
-        for service in ("xray-client", "migrate", "tracker", "bot", "reporter"):
+        for service in ("migrate", "tracker", "bot", "reporter"):
             match = re.search(
                 rf"^  {re.escape(service)}:\n(?P<body>.*?)(?=^  [a-z][a-z_-]*:\n|\Z)",
                 compose,
@@ -34,14 +34,15 @@ class ContainerSecurityContractTests(unittest.TestCase):
 
     def test_internal_proxy_and_reporter_are_not_published_to_the_host(self):
         compose = (ROOT / "compose.yml").read_text(encoding="utf-8")
-        for service in ("xray-client", "reporter"):
+        for service in ("bot", "reporter"):
             with self.subTest(service=service):
                 section = re.search(
                     rf"^  {re.escape(service)}:\n(?P<body>.*?)(?=^  [a-z][a-z_-]*:\n|\\Z)",
                     compose,
                     flags=re.MULTILINE | re.DOTALL,
                 ).group("body")
-                self.assertIn("expose:", section)
+                if service == "reporter":
+                    self.assertIn("expose:", section)
                 self.assertNotRegex(section, r"(?m)^    ports:")
 
     def test_tracker_certificates_are_installed_during_image_build(self):

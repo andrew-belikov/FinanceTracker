@@ -22,13 +22,16 @@ class ComposeHealthcheckContractTests(unittest.TestCase):
         self.assertIn("TRACKER_READY_FILE", tracker)
         self.assertIn("TRACKER_READY_MAX_AGE_SECONDS", tracker)
 
-    def test_bot_has_process_healthcheck_and_waits_for_healthy_proxy(self):
+    def test_bot_has_process_healthcheck_and_uses_external_socks(self):
         bot = self.service_block("bot", "reporter")
         self.assertIn("healthcheck:", bot)
         self.assertIn("financetracker-bot-healthcheck", bot)
         self.assertIn("BOT_READY_FILE", bot)
         self.assertIn("BOT_READY_MAX_AGE_SECONDS", bot)
-        self.assertRegex(bot, r"(?ms)xray-client:\s*\n\s+condition:\s+service_healthy")
+        self.assertNotIn("xray-client", COMPOSE_TEXT)
+        self.assertIn("BOT_PROXY_ENDPOINT: socks5h://vpn-financetracker:1080", bot)
+        self.assertIn('BOT_PROXY_ENABLED: "true"', bot)
+        self.assertIn('JOBQUEUE_SMOKE_TEST_ON_START: "false"', bot)
 
     def test_ollama_network_is_opt_in(self):
         reporter = COMPOSE_TEXT.split("  reporter:\n", 1)[1].split("\nvolumes:\n", 1)[0]

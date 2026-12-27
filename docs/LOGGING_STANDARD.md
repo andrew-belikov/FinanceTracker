@@ -148,7 +148,7 @@
 
 Если сервис запускает дочерний процесс, его stdout/stderr нельзя просто пробрасывать в контейнерный лог.
 
-Штатные строки child-process Xray (например, accepted connections) имеют
+Для прежнего локального прокси штатные строки дочернего процесса Xray (например, accepted connections) имеют
 уровень `DEBUG`; строки с warning/error/failure сохраняют соответствующий
 `WARNING`/`ERROR`. События failover и recovery остаются явными first-party
 событиями уровня `INFO` или выше. Автоматические сообщения APScheduler
@@ -199,7 +199,7 @@
 
 - Канонический formatter, sanitizer и first-party API находятся в
   `src/financetracker/common/logging_setup.py`.
-- Контракт обязателен для `tracker`, `bot`, `reporter`, `xray-client`, их
+- Контракт обязателен для `tracker`, `bot`, `reporter`, их
   entrypoint и healthcheck-процессов.
 - `tests/test_logging_setup.py` проверяет форму событий и fallback.
 - `tests/test_logging_privacy_contract.py` проверяет редакцию чувствительных

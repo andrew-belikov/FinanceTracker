@@ -362,16 +362,14 @@ class DebugArtifactTests(unittest.TestCase):
 class ComposeIsolationTests(unittest.TestCase):
     def test_proxy_and_reporter_use_dedicated_internal_networks(self):
         compose = (PROJECT_ROOT / "compose.yml").read_text(encoding="utf-8")
-        xray = compose.split("  xray-client:", 1)[1].split("\n  migrate:", 1)[0]
+        self.assertNotIn("xray-client", compose)
         bot = compose.split("  bot:", 1)[1].split("\n  reporter:", 1)[0]
         reporter = compose.split("  reporter:", 1)[1].split("\nvolumes:", 1)[0]
         self.assertIn("bot_proxy_internal:", compose)
         self.assertIn("bot_reporter_internal:", compose)
         self.assertIn("internal: true", compose)
-        self.assertIn("      - bot_proxy_internal", xray)
-        self.assertIn("      - xray_egress", xray)
-        self.assertNotIn("      - default", xray)
-        self.assertNotIn("ports:", xray)
+        self.assertIn("name: vpngateway_financetracker", compose)
+        self.assertNotIn("      - bot_proxy_internal", reporter)
         self.assertIn("      - bot_proxy_internal", bot)
         self.assertIn("      - bot_reporter_internal", bot)
         self.assertIn("      - bot_reporter_internal", reporter)
