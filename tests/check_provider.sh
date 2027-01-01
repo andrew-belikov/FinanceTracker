@@ -7,6 +7,7 @@ export PROVIDER_DB_CONTAINER=financetracker-ci-db-1
 export PROVIDER_NETWORK="${COMPOSE_PROJECT_NAME:-financetracker}-provider-ci"
 export PROVIDER_UID="$(id -u)" PROVIDER_GID="$(id -g)"
 export POSTGRES_DB=financetracker_ci
+export TINKOFF_ACCOUNT_ID=demo TIMEZONE=Europe/Moscow
 scratch="$(mktemp -d)"
 export PROVIDER_SECRETS="$scratch/access"
 compose=(docker compose --env-file "${APP_ENV_FILE:?}")
@@ -144,6 +145,35 @@ for unit in db tracker reporter bot; do
 done
 "${compose[@]}" up -d --no-deps --no-build --pull never --wait --wait-timeout 60 "$service"
 probe 125.00
+# Exercise the exact launcher container, HTTP contract and atomic bind-file handoff.
+sql <<'SQL'
+SET TIME ZONE 'Europe/Moscow';
+INSERT INTO portfolio_snapshots(account_id,snapshot_date,snapshot_at,currency,total_value)
+SELECT 'demo',d::date,d,'RUB',CASE WHEN d < date_trunc('month',now()) THEN 100 ELSE 160 END
+FROM generate_series(date_trunc('month',now()) - interval '2 days',now(),interval '1 day') AS d
+ON CONFLICT (account_id,snapshot_date) DO UPDATE
+SET snapshot_at=EXCLUDED.snapshot_at,total_value=EXCLUDED.total_value;
+INSERT INTO portfolio_snapshots(account_id,snapshot_date,snapshot_at,currency,total_value)
+VALUES ('another',CURRENT_DATE,now(),'RUB',999);
+INSERT INTO operations(account_id,operation_id,operation_type,state,date,amount,currency)
+VALUES ('demo','input','OPERATION_TYPE_INPUT','OPERATION_STATE_EXECUTED',date_trunc('month',now()),50,'RUB');
+UPDATE operation_sync SET synced_through=now() WHERE account_id='demo';
+SQL
+python3 - "$("${compose[@]}" ps -q "$service")" "$scratch" <<'PY'
+import json, os, sys
+from pathlib import Path
+from scripts import export_launcher_iis as launcher
+
+launcher.PROVIDER = sys.argv[1]
+launcher.NETWORK = os.environ["PROVIDER_NETWORK"]
+folder = Path(sys.argv[2])
+launcher.publish(folder, folder / "access/bearer")
+path = folder / "iis.json"
+assert path.stat().st_mode & 0o777 == 0o600
+data = json.loads(path.read_bytes())
+assert data["balance_rub"] == 160 and data["month_percent"] == 10
+assert 1 <= len(data["chart_percent"]) <= 31 and set(data["chart_percent"]) == {10}
+PY
 "${compose[@]}" stop "$service"
 for unit in db tracker reporter bot; do
   [[ "$(docker inspect -f '{{.State.Health.Status}}' "$("${compose[@]}" ps -q "$unit")")" == healthy ]]
