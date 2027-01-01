@@ -50,7 +50,7 @@ T-Invest API
 | `bot` | `financetracker-bot` | Telegram-команды, плановые отчёты и уведомления, dataset export, управление целями ребалансировки | Telegram long polling; читает product data, пишет bot-owned state; вызывает `reporter` |
 | `reporter` | `financetracker-reporter` | Сбор monthly payload, narrative, графиков, HTML и PDF | Read-only product queries к PostgreSQL; внутренний HTTP; опциональный Ollama |
 | `financetracker-provider` | `financetracker-provider` | [Чтение портфеля](contracts/provider.md) | Отдельная роль PostgreSQL и внутренняя сеть PersonalGateway |
-| Экспорт ИИС | [export_launcher_iis.py](../scripts/export_launcher_iis.py) | [Файл для FamilyLauncher](contracts/launcher-iis.md) | Разовый контейнер вне Compose, только сеть поставщика и временный файл |
+| Экспорт ИИС | [export_launcher_iis.py](../scripts/export_launcher_iis.py) | [Файл для FamilyLauncher](contracts/launcher-iis.md) | Python 3.12 на хосте, локальный `docker inspect` и HTTP в закрытой сети поставщика |
 
 Канонические console scripts объявлены в
 [`pyproject.toml`](../pyproject.toml). Образы и их системные зависимости заданы

@@ -145,7 +145,7 @@ for unit in db tracker reporter bot; do
 done
 "${compose[@]}" up -d --no-deps --no-build --pull never --wait --wait-timeout 60 "$service"
 probe 125.00
-# Exercise the exact launcher container, HTTP contract and atomic bind-file handoff.
+# Exercise the native exporter with no site packages against the isolated CI bridge.
 sql <<'SQL'
 SET TIME ZONE 'Europe/Moscow';
 INSERT INTO portfolio_snapshots(account_id,snapshot_date,snapshot_at,currency,total_value)
@@ -159,10 +159,11 @@ INSERT INTO operations(account_id,operation_id,operation_type,state,date,amount,
 VALUES ('demo','input','OPERATION_TYPE_INPUT','OPERATION_STATE_EXECUTED',date_trunc('month',now()),50,'RUB');
 UPDATE operation_sync SET synced_through=now() WHERE account_id='demo';
 SQL
-python3 - "$("${compose[@]}" ps -q "$service")" "$scratch" <<'PY'
+python3 -ISB - "$("${compose[@]}" ps -q "$service")" "$scratch" <<'PY'
 import json, os, sys
 from pathlib import Path
-from scripts import export_launcher_iis as launcher
+sys.path.insert(0, str(Path.cwd() / "scripts"))
+import export_launcher_iis as launcher
 
 launcher.PROVIDER = sys.argv[1]
 launcher.NETWORK = os.environ["PROVIDER_NETWORK"]

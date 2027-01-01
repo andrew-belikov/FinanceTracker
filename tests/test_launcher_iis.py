@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, UTC
 from decimal import Decimal
 from email.message import Message
 from io import BytesIO, StringIO
+from ipaddress import IPv4Address
 import json
 from pathlib import Path
 import stat
@@ -59,10 +60,7 @@ def movement(index, instant, amount, code="INPUT", **extra):
 
 def history(db, now):
     # Exercise the actual request, projection and wire encoding. Only HTTP and SQL are simulated.
-    with (
-        patch.object(worker, "secret", return_value=b"demo"),
-        patch.object(worker, "HTTPConnection") as client,
-    ):
+    with patch.object(worker, "HTTPConnection") as client:
         connection = client.return_value
 
         def respond(method, path, body, headers):
@@ -78,7 +76,9 @@ def history(db, now):
             response.read.side_effect = BytesIO(raw).read
 
         connection.request.side_effect = respond
-        return worker.history(now.astimezone(worker.ZONE).date())
+        result = worker.history(now.astimezone(worker.ZONE).date(), IPv4Address("172.22.1.4"), "demo")
+        client.assert_called_once_with("172.22.1.4", 8080, timeout=8)
+        return result
 
 
 class LauncherReturnTests(unittest.TestCase):
@@ -156,56 +156,102 @@ class PublicationTests(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.directory = Path(scratch.name)
         self.key = self.directory / "bearer"
-        self.key.write_bytes(b"synthetic")
+        self.key.write_bytes(b"synthetic" * 5)
         self.key.chmod(0o600)
         self.target = self.directory / "iis.json"
 
-    def test_only_fixed_account(self):
-        for selection in ("auto", " Auto ", "", "chosen"):
-            result = "sha256:image\nTINKOFF_ACCOUNT_ID=" + selection + "\n"
-            with patch.object(host.subprocess, "check_output", return_value=result):
-                if selection == "chosen":
-                    self.assertEqual(host.provider_image(), "sha256:image")
-                else:
-                    with self.assertRaises(ValueError):
-                        host.provider_image()
+    def test_only_fixed_account_on_live_internal_provider(self):
+        for error in (
+            "auto",
+            "empty",
+            "alias",
+            "stopped",
+            "changed",
+            "external",
+            "public",
+            "local",
+            "ipv6",
+            None,
+        ):
+            with self.subTest(error=error):
+                ip = {"public": "8.8.8.8", "local": "127.0.0.1", "ipv6": "::1"}.get(error, "172.22.1.4")
+                endpoint = json.dumps(
+                    {
+                        "IPAddress": ip,
+                        "NetworkID": "selected",
+                        "Aliases": ["wrong" if error == "alias" else "ft-provider-listener"],
+                    }
+                )
+                account = {"auto": " Auto ", "empty": ""}.get(error, "chosen")
+                running = "false" if error == "stopped" else "true"
+                container = f"{running}\n{endpoint}\nTINKOFF_ACCOUNT_ID={account}"
+                network = {"changed": "true bridge other", "external": "false bridge selected"}.get(
+                    error, "true bridge selected"
+                )
+                with patch.object(
+                    host.subprocess, "check_output", side_effect=[container, network]
+                ) as docker:
+                    if error:
+                        with self.assertRaises(ValueError):
+                            host.provider_address()
+                    else:
+                        self.assertEqual(host.provider_address(), IPv4Address(ip))
+                        for call in docker.call_args_list:
+                            args = call.args[0]
+                            self.assertEqual(
+                                args[:3], ["docker", "--host=unix:///var/run/docker.sock", "inspect"]
+                            )
+                        self.assertIn(host.NETWORK, docker.call_args_list[0].args[0][-2])
+                        self.assertEqual(docker.call_args_list[0].args[0][-1], host.PROVIDER)
+                        self.assertEqual(docker.call_args_list[1].args[0][-1], host.NETWORK)
 
     def test_atomic_private_replacement_and_failed_retry(self):
         self.target.write_bytes(b"previous")
         inode = self.target.stat().st_ino
-
-        def write(_, staging):
-            self.assertEqual(stat.S_IMODE(staging.stat().st_mode), 0o600)
-            staging.write_bytes(b"partial")
+        address = IPv4Address("172.22.1.4")
+        with (
+            patch.object(host, "provider_address", return_value=address),
+            patch.object(host, "export", return_value=b"complete") as export,
+        ):
+            with (
+                patch.object(host.os, "fsync", side_effect=OSError("interrupted")),
+                self.assertRaises(OSError),
+            ):
+                host.publish(self.directory, self.key)
             self.assertEqual(self.target.read_bytes(), b"previous")
-            staging.write_bytes(b"complete")
-
-        with patch.object(host, "collect", side_effect=write):
+            self.assertFalse(list(self.directory.glob(".iis-*")))
             host.publish(self.directory, self.key)
-        self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o600)
-        self.assertNotEqual(self.target.stat().st_ino, inode)
-        for failure in (OSError("private"), lambda _, path: path.write_bytes(b"x" * 4097)):
-            with patch.object(host, "collect", side_effect=failure), self.assertRaises((OSError, ValueError)):
+            export.assert_called_with(address, "synthetic" * 5)
+            self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o600)
+            self.assertNotEqual(self.target.stat().st_ino, inode)
+            export.return_value = b"x" * 4097
+            with self.assertRaises(ValueError):
                 host.publish(self.directory, self.key)
             self.assertEqual(self.target.read_bytes(), b"complete")
-            self.assertFalse(list(self.directory.glob(".iis-*")))
 
-    def test_refuse_public_directory_or_symlink_key(self):
+    def test_refuse_public_directory_or_unsafe_key(self):
         self.directory.chmod(0o755)
         with self.assertRaises(ValueError):
             host.publish(self.directory, self.key)
         self.directory.chmod(0o700)
         link = self.directory / "link"
         link.symlink_to(self.key)
+        with self.assertRaises(OSError):
+            host.read_bearer(link)
+        self.key.chmod(0o640)
         with self.assertRaises(ValueError):
-            host.publish(self.directory, link)
+            host.read_bearer(self.key)
+        self.key.chmod(0o600)
+        self.key.write_bytes(b"synthetic" * 5 + b"\nheader")
+        with self.assertRaises(ValueError):
+            host.read_bearer(self.key)
 
-    def test_worker_silent_on_failure(self):
+    def test_silent_on_failure(self):
         output = StringIO()
         with (
             redirect_stdout(output),
             redirect_stderr(output),
-            patch.object(worker, "history", side_effect=ValueError("private")),
+            patch.object(host, "publish", side_effect=ValueError("private")),
         ):
-            self.assertEqual(worker.main(), 1)
+            self.assertEqual(host.main(), 1)
         self.assertEqual(output.getvalue(), "")

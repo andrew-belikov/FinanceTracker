@@ -5,19 +5,17 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from http.client import HTTPConnection
 import json
-from pathlib import Path
+from ipaddress import IPv4Address
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from financetracker.domain.performance import compute_period_delta_excluding_external_flow, compute_twr_series
-from financetracker.provider.protocol import ROOT
-from financetracker.provider.server import secret
 
 
 ZONE = ZoneInfo("Europe/Moscow")
 
 
-def history(today):
+def history(today, address: IPv4Address, bearer: str):
     # Include the opening value in the same read-only transaction as all daily flows.
     params = {
         "from": (today.replace(day=1) - timedelta(days=1)).isoformat(),
@@ -25,15 +23,15 @@ def history(today):
         "interval": "day",
     }
     rid = str(uuid4())
-    with closing(HTTPConnection("ft-provider-listener", 8080, timeout=8)) as http:
+    with closing(HTTPConnection(str(address), 8080, timeout=8)) as http:
         http.request(
             "POST",
-            ROOT + "read_data",
+            "/internal/personal-gateway/v1/read_data",
             json.dumps({"method": "portfolio_history", "params": params}),
             {
                 "Content-Type": "application/json",
                 "X-Request-ID": rid,
-                "Authorization": "Bearer " + secret("bearer").decode(),
+                "Authorization": "Bearer " + bearer,
             },
         )
         response = http.getresponse()
@@ -103,18 +101,7 @@ def project(result, now):
     )
 
 
-def main():
-    try:
-        result = history(datetime.now(ZONE).date())
-        payload = project(result, datetime.now(UTC))
-        encoded = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        # Only the host's private staging file is writable inside the container.
-        Path("/export.json").write_bytes(encoded)
-        return 0
-    except Exception:
-        # Never forward credentials, response bodies, balances or exception text.
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+def export(address: IPv4Address, bearer: str) -> bytes:
+    result = history(datetime.now(ZONE).date(), address, bearer)
+    payload = project(result, datetime.now(UTC))
+    return json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
